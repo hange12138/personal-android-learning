@@ -11,6 +11,7 @@ jobs:
   build-livecontainer:
     name: Build LiveContainer (unsigned IPA, CI baseline)
     runs-on: xcode-27
+    permissions: { contents: write }
     steps:
       - name: Checkout this repo
         uses: actions/checkout@v6
@@ -44,8 +45,9 @@ jobs:
           cp -R archive.xcarchive/Products/Applications/LiveContainer.app Payload/
           zip -r LiveContainer-unsigned.ipa Payload -x "._*" -x ".DS_Store" -x "__MACOSX"
 
-      - name: Upload IPA artifact
-        uses: actions/upload-artifact@v7
+      - name: Publish IPA to Release
+        uses: softprops/action-gh-release@v3
         with:
-          name: LiveContainer-unsigned.ipa
-          path: LiveContainer-unsigned.ipa
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: LiveContainer-unsigned.ipa
