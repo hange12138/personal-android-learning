@@ -1,0 +1,5 @@
+upstream/
+archive.xcarchive/
+Payload/
+*.ipa
+.DS_Store
