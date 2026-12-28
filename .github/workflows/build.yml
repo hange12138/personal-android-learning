@@ -1,0 +1,51 @@
+name: Build
+
+on:
+  workflow_dispatch:
+
+env:
+  LIVECONTAINER_REF: 527ea7ec64b4a2ac9de4016cc7d20969a32e81f1
+  HUSK_REF: 44cbf400f872975151dec45c94b69e5d22d73e4e
+
+jobs:
+  build-livecontainer:
+    name: Build LiveContainer (unsigned IPA, CI baseline)
+    runs-on: xcode-27
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v6
+
+      - name: Clone LiveContainer at pinned ref
+        run: |
+          git clone https://github.com/LiveContainer/LiveContainer.git upstream/LiveContainer
+          cd upstream/LiveContainer
+          git checkout "$LIVECONTAINER_REF"
+          git submodule update --init --recursive
+
+      - name: Select Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.2'
+
+      - name: Archive (unsigned)
+        working-directory: upstream/LiveContainer
+        run: |
+          xcodebuild archive \
+            -archivePath "$GITHUB_WORKSPACE/archive" \
+            -scheme LiveContainer \
+            -project LiveContainer.xcodeproj \
+            -sdk iphoneos -arch arm64 \
+            -configuration Release \
+            CODE_SIGNING_ALLOWED=NO | xcpretty && exit ${PIPESTATUS[0]}
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -R archive.xcarchive/Products/Applications/LiveContainer.app Payload/
+          zip -r LiveContainer-unsigned.ipa Payload -x "._*" -x ".DS_Store" -x "__MACOSX"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: LiveContainer-unsigned.ipa
+          path: LiveContainer-unsigned.ipa
