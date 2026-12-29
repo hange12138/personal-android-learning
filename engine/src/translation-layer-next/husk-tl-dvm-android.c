@@ -15,6 +15,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreVideo/CoreVideo.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -1715,10 +1716,11 @@ static void *gl_main(void *arg)
         if (fresh) {
             makeCurrent(dpy, surf, surf, ui);
             int64_t t0 = now_ns();
-            if (any && has_dirty) ov_upload_dirty(&ov, px, fw, fh, dirty[0], dirty[1], dirty[2], dirty[3]);
-            else if (any) ov_upload(&ov, px, fw, fh);
-            video_hole_apply();     /* hole + this UI frame take effect in one composite */
-            else ov.tw = ov.th = 0;
+            if (any) {
+                if (has_dirty) ov_upload_dirty(&ov, px, fw, fh, dirty[0], dirty[1], dirty[2], dirty[3]);
+                else ov_upload(&ov, px, fw, fh);
+                video_hole_apply();     /* hole + this UI frame take effect in one composite */
+            } else ov.tw = ov.th = 0;
             ui_ns = now_ns() - t0;
             tl_ui_frame_done();
         }
@@ -1766,15 +1768,15 @@ static void *gl_main(void *arg)
         video_state(&vid_on, &vx, &vy, &vw2, &vh2);
         bool vid_geo = vid_fresh && (!have_pres || vid_on != pres_vid_on
                        || (vid_on && (vx != pres_vx || vy != pres_vy || vw2 != pres_vw || vh2 != pres_vh)));
-        bool want = drew || fresh || app_fresh || vid_fresh || lay_fresh;
-        bool hold_present = want && !app && !drew && !fresh && !app_fresh
+        bool want_present = drew || fresh || app_fresh || vid_fresh || lay_fresh;
+        bool hold_present = want_present && !app && !drew && !fresh && !app_fresh
             && ((vid_geo && vid_hold < 2) || (lay_fresh && lay_hold < 2));
         if (hold_present) {
             if (vid_geo) vid_hold++;
             if (lay_fresh) lay_hold++;
             PF.holds++;
             /* vid_seq/lay_seq stay stale, so the change is still fresh next tick */
-        } else if (want) {
+        } else if (want_present) {
             if ((vid_geo && vid_hold >= 2 && !fresh) || (lay_fresh && lay_hold >= 2 && !fresh)) PF.hold_timeouts++;
             vid_seq = vq; lay_seq = lq;
             vid_hold = lay_hold = 0;
@@ -1801,7 +1803,7 @@ static void *gl_main(void *arg)
          * drag the cadence or queue extra swaps inside one vsync). Idle: with nothing fresh
          * for a while, wake less often -- capped near 60 Hz checks so a tap's first frame
          * is never delayed more than ~16 ms. pace_div is the thermal governor's step. */
-        idle_ticks = want ? 0 : idle_ticks + 1;
+        idle_ticks = want_present ? 0 : idle_ticks + 1;
         int64_t period = tl_vsync_ns() * PF.pace_div;
         if (idle_ticks > 60 && period < 16666666ll) period = period * 2 < 16666666ll ? period * 2 : 16666666ll;
         next += period;

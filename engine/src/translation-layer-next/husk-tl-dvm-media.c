@@ -171,8 +171,8 @@ static bool session_make(codec *c)
     if (c->fmt) CFRelease(c->fmt);
     c->fmt = fmt;
     session_drop(c);
-    int fmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;  /* 420v: 1.5 B/px vs BGRA 4, VT native output */
-    CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &fmt);
+    int pixfmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;  /* 420v: 1.5 B/px vs BGRA 4, VT native output */
+    CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &pixfmt);
     const void *k[] = { kCVPixelBufferPixelFormatTypeKey }, *v[] = { n };
     CFDictionaryRef dest = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     VTDecompressionOutputCallbackRecord cb = { vt_out, c };
