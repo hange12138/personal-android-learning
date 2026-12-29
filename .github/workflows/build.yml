@@ -46,17 +46,12 @@ jobs:
             AndroidEngine.framework.zip.sha256
 
   build-host:
-    name: Build LiveContainer + Android (unsigned IPA)
+    name: Build LiveContainer host (unsigned IPA, no engine embedded)
     runs-on: xcode-27
     timeout-minutes: 60
-    needs: build-engine
     steps:
       - name: Checkout this repo
         uses: actions/checkout@v6
-      - name: Download engine artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: AndroidEngine.framework.zip
       - name: Clone LiveContainer at pinned ref
         run: |
           git clone https://github.com/LiveContainer/LiveContainer.git upstream/LiveContainer
@@ -67,7 +62,7 @@ jobs:
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: '27.2'
-      - name: Build host IPA with embedded engine
+      - name: Build host IPA (engine is an importable plugin)
         run: bash scripts/build-host.sh
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v7
