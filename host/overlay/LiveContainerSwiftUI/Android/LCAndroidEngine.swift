@@ -80,7 +80,7 @@ enum LCAndroidEngine {
     typealias AotPrepareFn = @convention(c) (UnsafePointer<UnsafePointer<CChar>?>?, Int32, UnsafePointer<CChar>, UnsafePointer<UInt8>?, Int, UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>, AotProgressCb?, UnsafeMutableRawPointer?, UnsafeMutablePointer<CChar>, Int) -> Int32
     typealias ChainFn = @convention(c) (UnsafePointer<CChar>) -> Int32
     struct Perf { var fps: Double = 0; var meanMs: Double = 0; var maxMs: Double = 0 }
-    typealias PerfFn = @convention(c) (UnsafeMutablePointer<Perf>) -> Void
+    typealias PerfFn = @convention(c) (UnsafeMutableRawPointer) -> Void
     typealias SetAotDirFn = @convention(c) (UnsafePointer<CChar>?) -> Void
 
     // MARK: metadata
@@ -128,7 +128,7 @@ enum LCAndroidEngine {
     /// Frames the engine presented since the last call (husk_unity_perf).
     static var perfFps: Double {
         guard let fn = sym("husk_unity_perf_snapshot", as: PerfFn.self) else { return 0 }
-        var perf = Perf(); fn(&perf); return perf.fps
+        var perf = Perf(); withUnsafeMutablePointer(to: &perf) { fn(UnsafeMutableRawPointer($0)) }; return perf.fps
     }
 
     /// Render scale (pixels per point). 1.5 = 流畅 (44% fewer pixels than 2x:
@@ -146,6 +146,19 @@ enum LCAndroidEngine {
         sym("husk_unity_touch", as: TouchFn.self)?(phase, id, x, y)
     }
     static func setPaused(_ paused: Bool) { sym("husk_unity_set_paused", as: PausedFn.self)?(paused) }
+
+    /// End the engine session so another (or the same) app can launch in
+    /// this process. The render thread's EGL surface is bound to the metal
+    /// layer passed at launch; merely pausing and presenting a new view
+    /// leaves it drawing into the old, off-screen layer (black screen).
+    /// husk_native_unload stops the app/render threads and resets the
+    /// session to idle. It joins threads, so it runs off the main thread.
+    static func unload() async {
+        guard state != 0 else { return }
+        await Task.detached(priority: .userInitiated) {
+            sym("husk_native_unload", as: VoidFn.self)?()
+        }.value
+    }
     static func back() { sym("husk_java_back", as: VoidFn.self)?() }
     static func insertText(_ s: String) { s.withCString { sym("husk_java_insert_text", as: TextFn.self)?($0) } }
     static func deleteBackward() { sym("husk_java_delete_backward", as: VoidFn.self)?() }
