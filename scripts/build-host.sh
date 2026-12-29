@@ -1,8 +1,8 @@
 #!/bin/bash
-# Build the modified LiveContainer IPA with AndroidEngine.framework embedded.
+# Build the modified LiveContainer IPA (host only — the Android engine is a
+# plugin module the user imports into the app, NOT embedded in the IPA).
 # Assumes: cwd = repo root, upstream/LiveContainer cloned at pinned ref with
-# submodules, AndroidEngine.framework.zip in cwd (from the engine job),
-# Xcode 27 selected. Output: LiveContainer-Android-unsigned.ipa
+# submodules, Xcode 27 selected. Output: LiveContainer-Android-unsigned.ipa
 set -euo pipefail
 
 echo "== Apply host patches + overlay =="
@@ -16,30 +16,27 @@ cp -R host/overlay/LiveContainerSwiftUI/Android \
 ls upstream/LiveContainer/LiveContainerSwiftUI/Android
 
 echo "== Archive LiveContainer (unsigned) =="
+set +e
 (cd upstream/LiveContainer && xcodebuild archive \
   -archivePath "$GITHUB_WORKSPACE/archive" \
   -scheme LiveContainer \
   -project LiveContainer.xcodeproj \
   -sdk iphoneos -arch arm64 \
   -configuration Release \
-  CODE_SIGNING_ALLOWED=NO | xcpretty && exit ${PIPESTATUS[0]})
+  CODE_SIGNING_ALLOWED=NO) > host-build.log 2>&1
+status=$?
+set -e
+grep -E "error:|warning: |BUILD (SUCCEEDED|FAILED)" host-build.log | head -100 || true
+if [ "$status" -ne 0 ]; then
+  echo "== xcodebuild failed ($status), last 200 log lines =="
+  tail -200 host-build.log
+  exit "$status"
+fi
 
-echo "== Embed AndroidEngine.framework =="
 APP=archive.xcarchive/Products/Applications/LiveContainer.app
 test -d "$APP"
-rm -rf engine-unzip && mkdir engine-unzip
-unzip -q AndroidEngine.framework.zip -d engine-unzip
-test -f engine-unzip/AndroidEngine.framework/AndroidEngine
-mkdir -p "$APP/Frameworks"
-rm -rf "$APP/Frameworks/AndroidEngine.framework"
-cp -R engine-unzip/AndroidEngine.framework "$APP/Frameworks/"
-# Ad-hoc sign inside-out so the bundle is well-formed; AltStore re-signs
-# everything (including the nested framework + ANGLE) with the user's cert.
-codesign --force --sign - --timestamp=none \
-  "$APP/Frameworks/AndroidEngine.framework/Frameworks/libANGLE-shared.dylib"
-codesign --force --sign - --timestamp=none \
-  "$APP/Frameworks/AndroidEngine.framework"
-du -sh "$APP/Frameworks/AndroidEngine.framework"
+# Guard: engine must not sneak back into the IPA.
+test ! -e "$APP/Frameworks/AndroidEngine.framework"
 
 echo "== Package unsigned IPA =="
 rm -rf Payload && mkdir Payload
