@@ -5,7 +5,7 @@
  *
  * Video: MediaCodec takes Annex-B access units (start codes, parameter sets in band or as csd-0/csd-1); VideoToolbox takes
  * length-prefixed NAL units under a format description built from the parameter sets. Each queued access unit is converted and
- * decoded synchronously; decoded frames (32BGRA pixel buffers) come out in decode order, so they wait in a small buffer sorted by
+ * decoded synchronously; decoded frames (420v biplanar YUV pixel buffers, like ALink's zero-copy path) come out in decode order, so they wait in a small buffer sorted by
  * presentation time and leave it in display order, as MediaCodec hands them out. The Java side draws a frame into a Bitmap
  * (renderFrame) and the Bitmap into the app's Surface.
  *
@@ -81,11 +81,11 @@ static void blob_set(blob *b, const uint8_t *d, size_t n, bool *changed)
 /* Safety net behind the Java side's output backpressure: never let decoded frames pile up without bound
    (each is a full-size BGRA buffer). The oldest ready frame goes first; a dropped frame is a glitch,
    an unbounded queue is a jetsam kill. */
-#define MAX_QUEUED_FRAMES 24
+static int max_queued_frames(void) { bool tl_mm_address_space_short(void); return tl_mm_address_space_short() ? 12 : 24; }  /* 省地址档队列减半 */
 static void ready_push(codec *c, frame *f)
 {
     f->next = NULL; *c->ready_tail = f; c->ready_tail = &f->next; c->nready++;
-    while (c->nready + c->nsorted > MAX_QUEUED_FRAMES && c->ready) {
+    while (c->nready + c->nsorted > max_queued_frames() && c->ready) {
         frame *old = c->ready; c->ready = old->next; c->nready--;
         if (!c->ready) c->ready_tail = &c->ready;
         CVPixelBufferRelease(old->pb); free(old);
@@ -141,7 +141,7 @@ static bool session_make(codec *c)
     c->width = (int)dims.width; c->height = (int)dims.height;
     if (c->vt && VTDecompressionSessionCanAcceptFormatDescription(c->vt, c->fmt)) return true;
     session_drop(c);
-    int fmt = kCVPixelFormatType_32BGRA;
+    int fmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;  /* 420v: 1.5 B/px vs BGRA 4, VT native output */
     CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &fmt);
     const void *k[] = { kCVPixelBufferPixelFormatTypeKey }, *v[] = { n };
     CFDictionaryRef dest = CFDictionaryCreate(NULL, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
@@ -426,18 +426,44 @@ NAT(M_renderFrame)
     tl_abitmap_info bi; void *px = NULL;
     if (!f || !a[1].l || tl_AndroidBitmap_getInfo(NULL, a[1].l, &bi) || tl_AndroidBitmap_lockPixels(NULL, a[1].l, &px) || !px) { *ret = Z(false); return true; }
     CVPixelBufferLockBaseAddress(f->pb, kCVPixelBufferLock_ReadOnly);
-    uint8_t *base = CVPixelBufferGetBaseAddress(f->pb);
-    size_t stride = CVPixelBufferGetBytesPerRow(f->pb);
     CGRect r = CVImageBufferGetCleanRect(f->pb);
     size_t x0 = (size_t)r.origin.x, y0 = (size_t)r.origin.y;
     size_t w = bi.width, h = bi.height;
     if (w > CVPixelBufferGetWidth(f->pb) - x0) w = CVPixelBufferGetWidth(f->pb) - x0;
     if (h > CVPixelBufferGetHeight(f->pb) - y0) h = CVPixelBufferGetHeight(f->pb) - y0;
     bool ok = false;
-    if (base) {
-        vImage_Buffer s = { base + y0 * stride + x0 * 4, h, w, stride }, d = { px, h, w, bi.stride };
-        const uint8_t map[4] = { 2, 1, 0, 3 };                     /* BGRA -> RGBA */
-        ok = vImagePermuteChannels_ARGB8888(&s, &d, map, kvImageNoFlags) == kvImageNoError;
+    if (CVPixelBufferGetPixelFormatType(f->pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        && CVPixelBufferGetPlaneCount(f->pb) >= 2) {
+        /* 420v -> RGBA with Accelerate (NEON): no BGRA full frame anywhere in the chain.
+           Matrix from the buffer's attachments, BT.709 for HD as fallback. */
+        CFStringRef mtx = CVBufferCopyAttachment(f->pb, kCVImageBufferYCbCrMatrixKey, NULL);
+        bool bt709 = mtx ? CFEqual(mtx, kCVImageBufferYCbCrMatrix_ITU_R_709_2) : (w >= 1280 || h >= 720);
+        if (mtx) CFRelease(mtx);
+        vImage_YpCbCrToARGB info;
+        const vImage_YpCbCrPixelRange range = { 16, 128, 235, 240, 255, 0, 255, 0 };
+        if (vImageConvert_YpCbCrToARGB_GenerateConversion(bt709 ? kvImage_YpCbCrToARGBMatrix_ITU_R_709_2
+                                                                : kvImage_YpCbCrToARGBMatrix_ITU_R_601_4,
+                                                         &range, &info, kvImage420Yp8_CbCr8, kvImageARGB8888, kvImageNoFlags) == kvImageNoError) {
+            uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(f->pb, 0);
+            uint8_t *uvp = CVPixelBufferGetBaseAddressOfPlane(f->pb, 1);
+            if (yp && uvp) {
+                vImage_Buffer ys = { yp + y0 * CVPixelBufferGetBytesPerRowOfPlane(f->pb, 0) + x0, h, w,
+                                     CVPixelBufferGetBytesPerRowOfPlane(f->pb, 0) };
+                vImage_Buffer uvs = { uvp + (y0 / 2) * CVPixelBufferGetBytesPerRowOfPlane(f->pb, 1) + (x0 & ~1u), h / 2, w / 2,
+                                      CVPixelBufferGetBytesPerRowOfPlane(f->pb, 1) };
+                vImage_Buffer d = { px, h, w, bi.stride };
+                const uint8_t map[4] = { 1, 2, 3, 0 };             /* ARGB -> RGBA byte order */
+                ok = vImageConvert_420YpCbCr8BiPlanarToARGB8888(&ys, &uvs, &d, &info, map, 255, kvImageNoFlags) == kvImageNoError;
+            }
+        }
+    } else {
+        uint8_t *base = CVPixelBufferGetBaseAddress(f->pb);
+        size_t stride = CVPixelBufferGetBytesPerRow(f->pb);
+        if (base) {
+            vImage_Buffer s2 = { base + y0 * stride + x0 * 4, h, w, stride }, d = { px, h, w, bi.stride };
+            const uint8_t map[4] = { 2, 1, 0, 3 };
+            ok = vImagePermuteChannels_ARGB8888(&s2, &d, map, kvImageNoFlags) == kvImageNoError;
+        }
     }
     CVPixelBufferUnlockBaseAddress(f->pb, kCVPixelBufferLock_ReadOnly);
     *ret = Z(ok);
@@ -478,6 +504,7 @@ NAT(M_destroy)
     free(c);
     return true;
 }
+NAT(M_addressMode) { (void)self; bool tl_mm_address_space_short(void); *ret = I(tl_mm_address_space_short() ? 1 : 0); return true; }
 NAT(M_size) { (void)self; codec *c = C; *ret = I(c->width << 16 | (c->height & 0xffff)); return true; }
 
 static const struct { const char *name, *sig; dvm_native_fn fn; } k_media[] = {
@@ -492,6 +519,7 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_media[] = {
     { "flush", "(J)V", M_flush },
     { "destroy", "(J)V", M_destroy },
     { "size", "(J)I", M_size },
+    { "addressMode", "()I", M_addressMode },
     { NULL, NULL, NULL },
 };
 dvm_native_fn tl_media_native(const char *name, const char *sig);

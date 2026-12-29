@@ -16,4 +16,6 @@ public final class MediaCodecNative {
     public static native void flush(long h);
     public static native void destroy(long h);
     public static native int size(long h);
+    /** 0 = standard (extended addressing), 1 = 省地址/compat (free signing). */
+    public static native int addressMode();
 }

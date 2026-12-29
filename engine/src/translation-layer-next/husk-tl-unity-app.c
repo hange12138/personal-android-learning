@@ -538,6 +538,10 @@ int husk_gamemaker_orientation(const char *apk) { return tl_gm_orientation(apk);
 bool husk_java_launch(const char *apk, const char *data_dir, void *metal_layer, int width, int height,
                       const char *angle_dylib, const char *ca_bundle)
 {
+    bool tl_mm_address_space_short(void);
+    bool compat = tl_mm_address_space_short();
+    setenv("TL_ADDRESS_MODE", compat ? "compat" : "standard", 1);
+    tl_log_line("mode: %s (%s)", compat ? "省地址/兼容" : "标准", compat ? "no extended addressing, queues halved" : "extended addressing");
     return launch(ENGINE_JAVA, apk, data_dir, metal_layer, width, height, angle_dylib, ca_bundle);
 }
 void husk_java_set_runtime(const char *root, float density)
