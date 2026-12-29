@@ -10,7 +10,6 @@ jobs:
   build-husk-engine:
     name: Build AndroidEngine.framework
     runs-on: xcode-27
-    permissions: { contents: write }
     steps:
       - name: Checkout this repo
         uses: actions/checkout@v6
@@ -36,11 +35,10 @@ jobs:
           key: husk-ipa-3.5.1
       - name: Build engine module
         run: bash scripts/build-engine.sh
-      - name: Publish engine module to Release
-        uses: softprops/action-gh-release@v3
+      - name: Upload engine module artifact
+        uses: actions/upload-artifact@v7
         with:
-          tag_name: engine-${{ github.run_number }}
-          name: Engine ${{ github.run_number }}
-          files: |
+          name: AndroidEngine.framework.zip
+          path: |
             AndroidEngine.framework.zip
             AndroidEngine.framework.zip.sha256
