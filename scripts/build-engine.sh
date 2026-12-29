@@ -1,5 +1,6 @@
 #!/bin/bash
-# Build AndroidEngine.framework (Husk translation layer only) on macOS CI.
+# Build AndroidEngine.framework (Husk translation layer only, packaged as
+# a LiveContainer UIAddOn plugin) on macOS CI.
 # Assumes: cwd = repo root, upstream/Husk cloned at pinned ref,
 # Xcode selected, xcodegen + JDK 17 installed (JAVA_HOME set).
 # Self-use stage: java-runtime/android-system/ANGLE are extracted from the
@@ -58,6 +59,9 @@ echo "== Assemble module bundle =="
 FW_SRC=build/engine-dd/Build/Products/Release-iphoneos/AndroidEngine.framework
 test -f "$FW_SRC/AndroidEngine"
 test -f "$FW_SRC/Info.plist"
+# UIAddOn entry point must be exported (constructor registers the settings
+# page; host probes lc_android_engine_ready to detect TweakLoader load).
+nm -gU "$FW_SRC/AndroidEngine" | grep -q " _lc_android_engine_ready$"
 rm -rf dist && mkdir -p dist/AndroidEngine.framework/Frameworks
 cp -R "$FW_SRC/" dist/AndroidEngine.framework/
 cp build/module/libANGLE-shared.dylib dist/AndroidEngine.framework/Frameworks/
@@ -65,7 +69,8 @@ cp -R build/module/java-runtime dist/AndroidEngine.framework/
 cp -R build/module/android-system dist/AndroidEngine.framework/
 cp build/module/cacert.pem dist/AndroidEngine.framework/
 # Ad-hoc sign inside-out so the bundle is well-formed; LiveContainer
-# re-signs with the user's certificate on import.
+# re-signs recursively (incl. nested ANGLE) with the user's certificate
+# on import into Tweaks/UIAddOns/.
 codesign --force --sign - --timestamp=none \
   dist/AndroidEngine.framework/Frameworks/libANGLE-shared.dylib
 codesign --force --sign - --timestamp=none dist/AndroidEngine.framework
