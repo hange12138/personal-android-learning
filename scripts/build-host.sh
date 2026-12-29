@@ -5,7 +5,12 @@
 # Xcode 27 selected. Output: LiveContainer-Android-unsigned.ipa
 set -euo pipefail
 
-echo "== Apply host overlay (zero upstream patches) =="
+echo "== Apply host patches + overlay =="
+for patch in host/patches/*.patch; do
+  echo "applying $patch"
+  git -C upstream/LiveContainer apply --check "$PWD/$patch"
+  git -C upstream/LiveContainer apply "$PWD/$patch"
+done
 cp -R host/overlay/LiveContainerSwiftUI/Android \
   upstream/LiveContainer/LiveContainerSwiftUI/Android
 ls upstream/LiveContainer/LiveContainerSwiftUI/Android
