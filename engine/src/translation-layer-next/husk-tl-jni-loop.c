@@ -30,7 +30,17 @@
 void tl_log_line(const char *fmt, ...);
 
 #define NS 1000000000ll
-#define VSYNC_NS (NS / 60)
+
+/* Display refresh rate: the host passes the screen's maximumFramesPerSecond as TL_REFRESH_HZ
+ * (120 on ProMotion); default 60 keeps upstream behaviour when unset. */
+static int tl_refresh_hz(void)
+{
+    static int hz;
+    if (!hz) { const char *e = getenv("TL_REFRESH_HZ"); hz = e ? atoi(e) : 60; if (hz < 30) hz = 30; if (hz > 240) hz = 240; }
+    return hz;
+}
+static int64_t tl_vsync_ns(void) { return 1000000000ll / tl_refresh_hz(); }
+#define VSYNC_NS (tl_vsync_ns())
 
 static jvalue vl(void *p) { jvalue v; v.j = 0; v.l = p; return v; }
 static jvalue vi(int i) { jvalue v; v.j = 0; v.i = i; return v; }
@@ -595,7 +605,7 @@ static void post_frame(jobj *self, jobj *cb, int64_t delay_ns)
     if (!l || !cb) return;
     int64_t t = now_ns() + delay_ns;
     ev *e = calloc(1, sizeof(*e));
-    e->when = (t / VSYNC_NS + 1) * VSYNC_NS;       /* the next 60 Hz boundary after t */
+    e->when = (t / VSYNC_NS + 1) * VSYNC_NS;       /* the next vsync boundary after t */
     e->frame = tl_jni_ref(cb);
     enqueue(l, e);
 }
