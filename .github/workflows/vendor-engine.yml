@@ -1,0 +1,28 @@
+name: Vendor engine source
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  vendor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy engine source into repo
+        run: |
+          git clone --depth 1 https://github.com/Leviidev/Husk.git /tmp/husk
+          cd /tmp/husk && git checkout 44cbf400f872975151dec45c94b69e5d22d73e4e 2>/dev/null || git fetch --depth 1 origin 44cbf400f872975151dec45c94b69e5d22d73e4e && git checkout FETCH_HEAD
+          cd "$GITHUB_WORKSPACE"
+          rm -rf engine/src
+          mkdir -p engine/src
+          cp -R /tmp/husk/src/translation-layer engine/src/
+          cp -R /tmp/husk/src/translation-layer-next engine/src/
+          cp -R /tmp/husk/src/java-framework engine/src/
+          cp /tmp/husk/src/app/Husk/Resources/cacert.pem engine/src/
+          cp /tmp/husk/LICENSE engine/src/ 2>/dev/null || true
+          find engine/src -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add engine/src
+          git commit -m "引擎源码入库（Husk 翻译层 + Java 框架）" || echo "nothing to commit"
+          git push
