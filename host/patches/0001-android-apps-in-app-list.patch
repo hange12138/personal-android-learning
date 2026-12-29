@@ -1,0 +1,167 @@
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppGridView.swift b/LiveContainerSwiftUI/Views/AppList/LCAppGridView.swift
+index eeef799..ef34b03 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppGridView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppGridView.swift
+@@ -6,6 +6,8 @@ final class LCAppGrid: NSObject, UICollectionViewDataSource, UICollectionViewDel
+     weak var controller: LCAppListViewController?
+     // A locked icon occupies a slot without exposing its model.
+     private var groups: [[LCAppModel?]] = [[]]
++    // Android apps appended after the iOS apps in section 0.
++    private var androidApps: [LCAndroidApp] = []
+     private var footer = ""
+     private var columns = LCAppGridLayout.defaultColumns
+     private var darkIcon = false
+@@ -27,6 +29,7 @@ final class LCAppGrid: NSObject, UICollectionViewDataSource, UICollectionViewDel
+             self?.section(index, width: environment.container.effectiveContentSize.width)
+         }, configuration: configuration)
+         collection.register(LCAppIconCell.self, forCellWithReuseIdentifier: "icon")
++        collection.register(LCAndroidIconCell.self, forCellWithReuseIdentifier: "android")
+         collection.register(LCAppSkeletonCell.self, forCellWithReuseIdentifier: "skeleton")
+         for kind in [UICollectionView.elementKindSectionHeader, UICollectionView.elementKindSectionFooter] {
+             collection.register(LCAppGridLabel.self, forSupplementaryViewOfKind: kind, withReuseIdentifier: kind)
+@@ -47,13 +50,15 @@ final class LCAppGrid: NSObject, UICollectionViewDataSource, UICollectionViewDel
+         collection.addGestureRecognizer(tap)
+     }
+ 
+-    func display(_ apps: [LCAppModel], hidden: [LCAppModel]?, skeletonCount: Int, footer: String,
++    func display(_ apps: [LCAppModel], android: [LCAndroidApp] = [], hidden: [LCAppModel]?, skeletonCount: Int, footer: String,
+                  darkIcon: Bool, columns: Int, animateChanges: Bool) {
++        let hadAndroid = !androidApps.isEmpty
++        androidApps = android
+         var next: [[LCAppModel?]] = [apps]
+         if let hidden {
+             next.append(skeletonCount > 0 ? Array(repeating: nil, count: skeletonCount) : hidden)
+         }
+-        let animate = animateChanges && collection.window != nil && !UIAccessibility.isReduceMotionEnabled
++        let animate = animateChanges && android.isEmpty && !hadAndroid && collection.window != nil && !UIAccessibility.isReduceMotionEnabled
+             && self.columns == columns && self.darkIcon == darkIcon && groups != next
+         self.columns = columns
+         self.darkIcon = darkIcon
+@@ -112,7 +117,13 @@ final class LCAppGrid: NSObject, UICollectionViewDataSource, UICollectionViewDel
+     }
+ 
+     func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
+-        groups[section].count
++        groups[section].count + (section == 0 ? androidApps.count : 0)
++    }
++
++    private func androidApp(at indexPath: IndexPath) -> LCAndroidApp? {
++        guard indexPath.section == 0 else { return nil }
++        let index = indexPath.item - groups[0].count
++        return androidApps.indices.contains(index) ? androidApps[index] : nil
+     }
+ 
+     private func model(at indexPath: IndexPath) -> LCAppModel? {
+@@ -134,6 +145,11 @@ final class LCAppGrid: NSObject, UICollectionViewDataSource, UICollectionViewDel
+     }
+ 
+     func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
++        if let app = androidApp(at: indexPath) {
++            let cell = collectionView.dequeueReusableCell(withReuseIdentifier: "android", for: indexPath) as! LCAndroidIconCell
++            cell.configure(app)
++            return cell
++        }
+         guard let model = model(at: indexPath) else {
+             return collectionView.dequeueReusableCell(withReuseIdentifier: "skeleton", for: indexPath)
+         }
+@@ -146,7 +162,9 @@ final class LCAppGrid: NSObject, UICollectionViewDataSource, UICollectionViewDel
+     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+         collectionView.deselectItem(at: indexPath, animated: false)
+         guard !editingLayout else { return }
+-        if let model = model(at: indexPath) {
++        if let app = androidApp(at: indexPath) {
++            controller?.launchAndroid(app)
++        } else if let model = model(at: indexPath) {
+             controller?.launch(model)
+         } else {
+             controller?.unlockHiddenApps()
+@@ -156,6 +174,11 @@ final class LCAppGrid: NSObject, UICollectionViewDataSource, UICollectionViewDel
+     func collectionView(_ collectionView: UICollectionView,
+                         contextMenuConfigurationForItemAt indexPath: IndexPath,
+                         point: CGPoint) -> UIContextMenuConfiguration? {
++        if let app = androidApp(at: indexPath), !editingLayout {
++            return UIContextMenuConfiguration(identifier: indexPath as NSIndexPath, previewProvider: nil) { [weak self] _ in
++                self?.controller?.menuAndroid(for: app)
++            }
++        }
+         guard let model = model(at: indexPath), !editingLayout, !model.isAppRunning, !model.isSigningInProgress else { return nil }
+         return UIContextMenuConfiguration(identifier: indexPath as NSIndexPath, previewProvider: nil) { [weak self] _ in
+             self?.controller?.menu(for: model)
+@@ -165,10 +188,14 @@ final class LCAppGrid: NSObject, UICollectionViewDataSource, UICollectionViewDel
+     func collectionView(_ collectionView: UICollectionView,
+                         previewForHighlightingContextMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+         guard let indexPath = configuration.identifier as? IndexPath,
+-              let cell = collectionView.cellForItem(at: indexPath) as? LCAppIconCell else { return nil }
++              let cell = collectionView.cellForItem(at: indexPath) else { return nil }
+         let parameters = UIPreviewParameters()
+         parameters.backgroundColor = .clear
+-        parameters.visiblePath = cell.previewPath
++        if let cell = cell as? LCAppIconCell {
++            parameters.visiblePath = cell.previewPath
++        } else if let cell = cell as? LCAndroidIconCell {
++            parameters.visiblePath = cell.previewPath
++        }
+         return UITargetedPreview(view: cell, parameters: parameters)
+     }
+ 
+@@ -207,6 +234,7 @@ final class LCAppGrid: NSObject, UICollectionViewDataSource, UICollectionViewDel
+     func collectionView(_ collectionView: UICollectionView, dragPreviewParametersForItemAt indexPath: IndexPath) -> UIDragPreviewParameters? {
+         let parameters = UIDragPreviewParameters()
+         parameters.visiblePath = (collectionView.cellForItem(at: indexPath) as? LCAppIconCell)?.previewPath
++            ?? (collectionView.cellForItem(at: indexPath) as? LCAndroidIconCell)?.previewPath
+         return parameters
+     }
+ 
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
+index bdf24b6..ab7a993 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
+@@ -143,7 +143,7 @@ final class LCAppListViewController: UIViewController, LCAppModelDelegate, UISea
+         }
+     }
+ 
+-    private func refresh(animateChanges: Bool = false) {
++    func refresh(animateChanges: Bool = false) {
+         lastApps = sharedModel.apps
+         lastHiddenApps = sharedModel.hiddenApps
+         unlocked = sharedModel.isHiddenAppUnlocked
+@@ -161,10 +161,16 @@ final class LCAppListViewController: UIViewController, LCAppModelDelegate, UISea
+         }
+ 
+         let visible = results(lastApps, hidden: false)
++        // Android apps (APK imports) share the grid, after the iOS apps.
++        LCAndroidStore.shared.reload()
++        let androidVisible = LCAndroidStore.shared.apps.filter {
++            query.isEmpty || $0.label.localizedCaseInsensitiveContains(query)
++                || $0.packageName.localizedCaseInsensitiveContains(query)
++        }
+         // Never let a search or the total count reveal a locked app.
+         let showHidden = strictHiding ? unlocked : !lastHiddenApps.isEmpty
+         let hidden = unlocked ? results(lastHiddenApps, hidden: true) : []
+-        let count = visible.count + hidden.count
++        let count = visible.count + hidden.count + androidVisible.count
+         var footer: [String] = []
+         if showHidden && lastHiddenApps.isEmpty {
+             footer.append("lc.appList.hideAppTip".loc)
+@@ -177,7 +183,7 @@ final class LCAppListViewController: UIViewController, LCAppModelDelegate, UISea
+         if sharedModel.multiLCStatus == 2 {
+             footer.append("lc.appList.manageInPrimaryTip".loc)
+         }
+-        grid.display(visible, hidden: showHidden ? hidden : nil,
++        grid.display(visible, android: androidVisible, hidden: showHidden ? hidden : nil,
+                      skeletonCount: showHidden && !unlocked ? lastHiddenApps.count : 0,
+                      footer: footer.joined(separator: "\n\n"),
+                      darkIcon: darkIcon, columns: columns, animateChanges: animateChanges)
+@@ -205,6 +211,12 @@ final class LCAppListViewController: UIViewController, LCAppModelDelegate, UISea
+                     },
+                     UIAction(title: "lc.appList.installFromUrl".loc, image: UIImage(systemName: "link.badge.plus")) { [weak self] _ in
+                         Task { await self?.startInstallFromUrl() }
++                    },
++                    UIAction(title: "通过 APK 安装", image: UIImage(systemName: "doc.badge.plus")) { [weak self] _ in
++                        self?.chooseAPK()
++                    },
++                    UIAction(title: "安卓设置", image: UIImage(systemName: "gearshape")) { [weak self] _ in
++                        self?.showAndroidSettings()
+                     }
+                 ])
+                 left.append(UIBarButtonItem(systemItem: .add, menu: menu))
