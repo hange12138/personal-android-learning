@@ -1,0 +1,41 @@
+diff --git a/src/translation-layer-next/husk-tl-dvm-android.c b/src/translation-layer-next/husk-tl-dvm-android.c
+index 58eba0e..bf3dd9d 100644
+--- a/src/translation-layer-next/husk-tl-dvm-android.c
++++ b/src/translation-layer-next/husk-tl-dvm-android.c
+@@ -583,6 +583,7 @@ bool tl_ui_has_frame(void);
+ typedef struct {
+     uint32_t prog, tex, vbo;
+     int tw, th;
++    uint8_t *shadow;                /* CPU copy of what the texture holds, for dirty-band uploads */
+ } overlay;
+ 
+ static uint32_t ov_shader(uint32_t kind, const char *src)
+@@ -634,12 +635,26 @@ static void ov_upload(overlay *o, const uint8_t *px, int w, int h)
+     activeTex(0x84C0);
+     bindTex(0x0DE1, o->tex);
+     pixelStore(0x0CF5, 4);
+-    if (o->tw != w || o->th != h) {
++    if (o->tw != w || o->th != h || !o->shadow) {
+         texParam(0x0DE1, 0x2801, 0x2601); texParam(0x0DE1, 0x2800, 0x2601);
+         texParam(0x0DE1, 0x2802, 0x812F); texParam(0x0DE1, 0x2803, 0x812F);
+         texImage(0x0DE1, 0, 0x1908, w, h, 0, 0x1908, 0x1401, px);
++        free(o->shadow);
++        o->shadow = malloc((size_t)w * h * 4);
++        if (o->shadow) memcpy(o->shadow, px, (size_t)w * h * 4);
+         o->tw = w; o->th = h;
+-    } else texSub(0x0DE1, 0, 0, 0, w, h, 0x1908, 0x1401, px);
++        return;
++    }
++    /* Dirty-band upload: only the row range that changed since the last frame goes to the GPU.
++     * Scrolling usually dirties most rows (little saved, one memcmp pass spent); static screens,
++     * dialogs, keyboards and partial animations upload a fraction of the frame. */
++    size_t row = (size_t)w * 4;
++    int y0 = 0, y1 = h - 1;
++    while (y0 < h && !memcmp(o->shadow + (size_t)y0 * row, px + (size_t)y0 * row, row)) y0++;
++    if (y0 == h) return;            /* identical frame: nothing to upload */
++    while (y1 > y0 && !memcmp(o->shadow + (size_t)y1 * row, px + (size_t)y1 * row, row)) y1--;
++    texSub(0x0DE1, 0, 0, y0, w, y1 - y0 + 1, 0x1908, 0x1401, px + (size_t)y0 * row);
++    memcpy(o->shadow + (size_t)y0 * row, px + (size_t)y0 * row, (size_t)(y1 - y0 + 1) * row);
+ }
+ 
+ static void ov_draw(overlay *o, int vw, int vh)
