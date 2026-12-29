@@ -27,7 +27,7 @@ targets:
         DEFINES_MODULE: YES
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: AndroidEngine
-        MARKETING_VERSION: "1.0"
+        MARKETING_VERSION: "1.1"
         CURRENT_PROJECT_VERSION: "1"
         SKIP_INSTALL: NO
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -60,3 +60,4 @@ targets:
           - "Accelerate"
           - "-framework"
           - "Security"
+          - "UIKit"
