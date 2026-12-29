@@ -453,7 +453,7 @@ NAT(M_renderFrame)
                                       CVPixelBufferGetBytesPerRowOfPlane(f->pb, 1) };
                 vImage_Buffer d = { px, h, w, bi.stride };
                 const uint8_t map[4] = { 1, 2, 3, 0 };             /* ARGB -> RGBA byte order */
-                ok = vImageConvert_420YpCbCr8BiPlanarToARGB8888(&ys, &uvs, &d, &info, map, 255, kvImageNoFlags) == kvImageNoError;
+                ok = vImageConvert_420Yp8_CbCr8ToARGB8888(&ys, &uvs, &d, &info, map, 255, kvImageNoFlags) == kvImageNoError;
             }
         }
     } else {
