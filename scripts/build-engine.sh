@@ -42,10 +42,30 @@ cp build/husk-framework.dex build/husk-framework-core.dex build/module/java-runt
 cp engine/src/cacert.pem build/module/
 # Our bundled CJK font subset (Noto Sans CJK SC, OFL; GB2312+kana, ~4 MB total):
 # lands where /system/fonts resolves, so the engine's cascade and Skia both find it.
+# Prefer the subset checked into engine/fonts/ (Regular ~1.9 MB, Bold ~2.0 MB);
+# downloading the full upstream OTFs instead bloated Build #23 to 83.6 MB
+# (each full OTF is 16 MB-class) and the unpinned raw URL has 404'd before.
 mkdir -p build/module/android-system/fonts
-# Fetch Noto Sans CJK SC (OFL) at build time instead of storing binaries in git.
-curl -fsSL -o build/module/android-system/fonts/NotoSansCJK-Regular.otf https://raw.githubusercontent.com/googlefonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf
-curl -fsSL -o build/module/android-system/fonts/NotoSansCJK-Bold.otf https://raw.githubusercontent.com/googlefonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Bold.otf
+FONT_SRC_DIR="engine/fonts"
+FONT_DST_DIR="build/module/android-system/fonts"
+if [ -f "$FONT_SRC_DIR/NotoSansCJK-Regular.otf" ] && [ -f "$FONT_SRC_DIR/NotoSansCJK-Bold.otf" ]; then
+  cp "$FONT_SRC_DIR/NotoSansCJK-Regular.otf" "$FONT_DST_DIR/NotoSansCJK-Regular.otf"
+  cp "$FONT_SRC_DIR/NotoSansCJK-Bold.otf" "$FONT_DST_DIR/NotoSansCJK-Bold.otf"
+  echo "Using bundled CJK font subset from $FONT_SRC_DIR/"
+else
+  echo "::warning:: Bundled CJK font subset missing in $FONT_SRC_DIR/ (expected NotoSansCJK-Regular.otf + NotoSansCJK-Bold.otf); falling back to downloading the FULL Noto Sans CJK SC OTFs, which will bloat the plugin by ~28 MB. Restore engine/fonts/ in the repo." >&2
+  curl -fsSL -o "$FONT_DST_DIR/NotoSansCJK-Regular.otf" https://raw.githubusercontent.com/googlefonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf
+  curl -fsSL -o "$FONT_DST_DIR/NotoSansCJK-Bold.otf" https://raw.githubusercontent.com/googlefonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Bold.otf
+fi
+test -s "$FONT_DST_DIR/NotoSansCJK-Regular.otf"
+test -s "$FONT_DST_DIR/NotoSansCJK-Bold.otf"
+# OFL requires the license to travel with the fonts.
+if [ -f "$FONT_SRC_DIR/LICENSE-NotoSansCJK.txt" ]; then
+  cp "$FONT_SRC_DIR/LICENSE-NotoSansCJK.txt" "$FONT_DST_DIR/LICENSE-NotoSansCJK.txt"
+else
+  echo "::warning:: $FONT_SRC_DIR/LICENSE-NotoSansCJK.txt missing; shipping CJK fonts without their OFL license text." >&2
+fi
+ls -lh "$FONT_DST_DIR"
 du -sh build/module/*
 
 echo "== Generate engine project =="

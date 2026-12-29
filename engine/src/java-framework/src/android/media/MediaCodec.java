@@ -83,6 +83,9 @@ public final class MediaCodec {
     }
     protected MediaCodec() { mName = ""; mMime = ""; mVideo = false; }
     public static MediaCodec createByCodecName(String name) throws IOException {
+        /* Gear interception: a hardcoded private/software decoder name must not bypass the list. */
+        if (MediaCodecList.isBlocked("createByCodecName", name))
+            throw new IllegalArgumentException("Failed to initialize " + name + ", error 0xfffffffe");
         MediaCodecInfo i = MediaCodecList.getInfoFor(name);
         if (i == null) throw new IllegalArgumentException("Failed to initialize " + name + ", error 0xfffffffe");
         if (i.isEncoder()) throw new IOException("Husk has no encoder " + name);
@@ -91,10 +94,15 @@ public final class MediaCodec {
     public static MediaCodec createByCodecNameForClient(String name, int pid, int uid) throws IOException { return createByCodecName(name); }
     public static MediaCodec createDecoderByType(String type) throws IOException {
         if (type == null) throw new NullPointerException();
+        if (MediaCodecList.isBlocked("createDecoderByType", type))
+            throw new IOException("Failed to create a decoder for " + type + " (blocked gear; Husk decodes H.264, HEVC, AAC and MP3 in hardware)");
         for (MediaCodecInfo i : MediaCodecList.infos()) for (String t : i.getSupportedTypes()) if (t.equalsIgnoreCase(type)) return new MediaCodec(i.getName(), t);
         throw new IOException("Failed to create a decoder for " + type + " (Husk decodes H.264, HEVC, AAC and MP3)");
     }
-    public static MediaCodec createEncoderByType(String type) throws IOException { throw new IOException("Husk has no " + type + " encoder"); }
+    public static MediaCodec createEncoderByType(String type) throws IOException {
+        MediaCodecList.isBlocked("createEncoderByType", type);
+        throw new IOException("Husk has no " + type + " encoder");
+    }
     public static Surface createPersistentInputSurface() { throw new IllegalArgumentException("Husk has no encoders"); }
     public static java.util.List getGloballyAvailableResources() { return new java.util.ArrayList(); }
     public static android.media.Image mapHardwareBuffer(android.hardware.HardwareBuffer b) { return null; }
@@ -106,9 +114,20 @@ public final class MediaCodec {
     }
     public void configure(MediaFormat format, Surface surface, MediaCrypto crypto, int flags) {
         synchronized (mLock) {
-            if (mState != ST_UNINITIALIZED) throw new IllegalStateException("configure in state " + mState);
+            /* Reconfigure after stop() is legal Android behaviour and the episode-switch path that
+               reuses this instance -- and with it the native VTDecompressionSession, which the
+               native side keeps when the new parameter sets are acceptable to it. Only a running
+               or released codec refuses configure. */
+            if (mState == ST_RUNNING || mState == ST_RELEASED) throw new IllegalStateException("configure in state " + mState);
             if ((flags & CONFIGURE_FLAG_ENCODE) != 0) throw new IllegalStateException("Husk has no encoders");
             MediaFormat f = format != null ? new MediaFormat(format) : new MediaFormat();
+            /* Last gear-interception entry: a hardware decoder created by name/type must not be
+               configured for a blocked private/software/AV1 format behind the list's back. */
+            String formatMime = f.getString(MediaFormat.KEY_MIME);
+            if (MediaCodecList.isBlocked("configure", formatMime))
+                throw new CodecException(0x80001000, "blocked gear " + formatMime + " for " + mName);
+            if (mState == ST_CONFIGURED) dropOutputs();   /* stale outputs from the previous episode */
+            mFormatPending = false; mFormatPendingFirst = true;
             mInputFormat = f; mSurface = surface;
             int w = f.getInteger(MediaFormat.KEY_WIDTH, 0), h = f.getInteger(MediaFormat.KEY_HEIGHT, 0);
             int rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE, 0), ch = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT, 0);
@@ -289,21 +308,40 @@ public final class MediaCodec {
         }
         drainHeldInputs();
         if (o.frame == 0) return;
-        if (TRACE && !render) mSkipped++;
-        long t0 = TRACE ? System.nanoTime() : 0;
+        if (!render) mSkipped++;                       /* dropped by the player (late frame / seek) */
+        long t0 = System.nanoTime();
         try { if (render) draw(o); } finally { husk.MediaCodecNative.freeFrame(o.frame); }
-        if (TRACE && render) mDrawNs += System.nanoTime() - t0;
+        if (render) {
+            mDrawNs += System.nanoTime() - t0;
+            /* Low-frequency present metering (native side reports decode time/frames/drops):
+               one line per 300 rendered frames, ~10 s of 30 fps playback. */
+            if (++mRendered % 300 == 0)
+                android.util.Log.i("MediaCodec", mName + " present: " + mRendered + " rendered, " + mSkipped
+                        + " skipped, " + (mDrawNs / 1000000 / mRendered) + " ms avg draw, " + mOutW + "x" + mOutH);
+        }
     }
     private static final boolean TRACE = System.getenv("TL_MEDIA_TRACE") != null;
-    private int mDrawn, mSkipped;
+    private int mDrawn, mSkipped, mRendered;
     private long mDrawNs;
+    private boolean mPresented;                        /* this codec put a frame in the compositor's video layer */
     private void draw(Out o) {
         Surface s = mSurface;
         if (TRACE && mDrawn++ % 30 == 0) android.util.Log.d("MediaCodec", mName + ": frame " + mDrawn + " at " + o.pts + " (" + mSkipped + " skipped, " + (mDrawn > 1 ? mDrawNs / 1000000 / (mDrawn - 1) : 0) + " ms a draw) " + mOutW + "x" + mOutH + " to " + (s != null ? s.huskView : null));
-        if (s == null || !s.isValid() || mOutW <= 0 || mOutH <= 0) return;
+        /* Flicker guard: the video layer keeps the last presented frame at its last rect until
+           replaced. If the surface is gone, or its view is detached/hidden/unsized, that rect is
+           stale -- the frame would hang at the old position while the UI moves (the up/down
+           flicker). Hide the layer instead of presenting at a snapshot we cannot trust, and do
+           not fall back to drawing into an invisible surface. Rect geometry following the view
+           every frame is the compositor's job, not this module's. */
+        if (s == null || !s.isValid() || mOutW <= 0 || mOutH <= 0
+                || (s.huskView != null && (!s.huskView.isAttachedToWindow() || !s.huskView.isShown()
+                        || s.huskView.getWidth() <= 0 || s.huskView.getHeight() <= 0))) {
+            if (mPresented) { husk.MediaCodecNative.hideVideo(); mPresented = false; }
+            return;
+        }
         // Zero-copy: the decoded 420v frame goes straight to the GPU compositor at the
         // SurfaceView's screen rect (Y/UV textures + shader). No Bitmap, no software Surface.
-        if (s.huskView != null && s.huskView.getWidth() > 0 && s.huskView.getHeight() > 0) {
+        if (s.huskView != null) {
             int[] loc = new int[2];
             s.huskView.getLocationOnScreen(loc);
             int vw = s.huskView.getWidth(), vh = s.huskView.getHeight();
@@ -315,6 +353,7 @@ public final class MediaCodec {
             }
             if (husk.MediaCodecNative.presentFrame(o.frame, dst.left, dst.top, dst.width(), dst.height())) {
                 o.frame = 0;            /* compositor owns it now; release() must not free it */
+                mPresented = true;
                 s.huskView.huskSetVideo(true);
                 OnFrameRenderedListener l = mRendered;
                 if (l != null) {
@@ -384,6 +423,9 @@ public final class MediaCodec {
     }
     public void stop() {
         synchronized (mLock) { if (mState == ST_RELEASED) throw new IllegalStateException(); mGeneration++; }
+        /* Episode switch: do not leave this codec's last frame hanging in the video layer at a
+           rect the next episode may not reuse. The native session itself is kept for reuse. */
+        if (mPresented) { husk.MediaCodecNative.hideVideo(); mPresented = false; }
         if (mNative != 0) husk.MediaCodecNative.flush(mNative);
         dropOutputs();
         synchronized (mLock) { if (mState == ST_RUNNING) mState = ST_CONFIGURED; mStartPending = false; mLock.notifyAll(); }
@@ -414,8 +456,15 @@ public final class MediaCodec {
     public void setCallback(Callback cb) { setCallback(cb, null); }
     public void setOnFrameRenderedListener(OnFrameRenderedListener l, Handler h) { mRendered = l; mRenderedHandler = h; }
     public void setOnFirstTunnelFrameReadyListener(Handler h, OnFirstTunnelFrameReadyListener l) {}
-    public void setOutputSurface(Surface s) { if (!mVideo) throw new IllegalStateException("not a video codec"); mSurface = s; }
-    public void detachOutputSurface() { mSurface = null; }
+    public void setOutputSurface(Surface s) {
+        if (!mVideo) throw new IllegalStateException("not a video codec");
+        if (s != mSurface && mPresented) { husk.MediaCodecNative.hideVideo(); mPresented = false; }  /* old rect is stale */
+        mSurface = s;
+    }
+    public void detachOutputSurface() {
+        if (mPresented) { husk.MediaCodecNative.hideVideo(); mPresented = false; }
+        mSurface = null;
+    }
     public void setVideoScalingMode(int mode) { mScaling = mode; }
     public void setParameters(android.os.Bundle b) {}
     public void setAudioPresentation(AudioPresentation p) {}

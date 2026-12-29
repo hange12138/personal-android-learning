@@ -1485,6 +1485,7 @@ static struct {
     pthread_mutex_t lock;
     pthread_cond_t consumed;
     const uint8_t *px; int w, h;    /* the latest frame, borrowed from one of ViewRoot's two screen bitmaps */
+    int dirty[4]; bool has_dirty;   /* presentDirty band: only these rows changed (superset) */
     atomic_bool fresh;
     atomic_bool any;
     bool inflight;                  /* px is presented but the GL thread has not finished uploading it */
@@ -1501,6 +1502,23 @@ NAT(G_present)
     pthread_mutex_lock(&S.lock);
     if (b) { S.px = b->px; S.w = b->w; S.h = b->h; S.inflight = true; }
     else { S.px = NULL; S.inflight = false; pthread_cond_broadcast(&S.consumed); }
+    S.has_dirty = false;
+    pthread_mutex_unlock(&S.lock);
+    atomic_store(&S.any, b != NULL);
+    atomic_store(&S.fresh, true);
+    return true;
+}
+/* husk.Gfx.presentDirty(bitmap, l, t, r, b): present() with the changed band known. */
+NAT(G_presentDirty)
+{
+    (void)self; (void)ret;
+    gbitmap *b = H(gbitmap, 0);
+    pthread_mutex_lock(&S.lock);
+    if (b) {
+        S.px = b->px; S.w = b->w; S.h = b->h; S.inflight = true;
+        S.dirty[0] = a[1].i; S.dirty[1] = a[2].i; S.dirty[2] = a[3].i; S.dirty[3] = a[4].i;
+        S.has_dirty = true;
+    } else { S.px = NULL; S.inflight = false; S.has_dirty = false; pthread_cond_broadcast(&S.consumed); }
     pthread_mutex_unlock(&S.lock);
     atomic_store(&S.any, b != NULL);
     atomic_store(&S.fresh, true);
@@ -1525,11 +1543,13 @@ NAT(G_awaitReusable)
 }
 
 /* For the GL thread: when there is a new frame, its pixels (locked until tl_ui_frame_done). */
-bool tl_ui_frame_take(const uint8_t **px, int *w, int *h, bool *any)
+bool tl_ui_frame_take(const uint8_t **px, int *w, int *h, bool *any, int dirty[4], bool *has_dirty)
 {
     if (!atomic_exchange(&S.fresh, false)) return false;
     pthread_mutex_lock(&S.lock);
     *px = S.px; *w = S.w; *h = S.h; *any = atomic_load(&S.any);
+    if (dirty) memcpy(dirty, S.dirty, sizeof(S.dirty));
+    if (has_dirty) *has_dirty = S.has_dirty;
     return true;
 }
 void tl_ui_frame_done(void)
@@ -1553,6 +1573,9 @@ void tl_ui_frame_reset(void)
 
 void tl_layer_begin(void);
 void tl_layer_queue(int64_t id, const uint8_t *px, int w, int h, int gen, int x, int y, int dw, int dh, int alpha);
+void tl_layer_queue_ex(int64_t id, const uint8_t *px, int w, int h, int gen, int x, int y, int dw, int dh, int alpha,
+                       int clipL, int clipT, int clipR, int clipB, float radius, int z);
+void tl_video_hole(int x, int y, int w, int h, bool visible);
 void tl_layer_commit(void);
 NAT(G_layerBegin) { (void)self; (void)a; (void)ret; tl_layer_begin(); return true; }
 NAT(G_layerCommit) { (void)self; (void)a; (void)ret; tl_layer_commit(); return true; }
@@ -1563,6 +1586,20 @@ NAT(G_layerQueue)
     (void)self; (void)ret;
     gbitmap *b = H(gbitmap, 1);
     if (b) tl_layer_queue(a[0].j, b->px, b->w, b->h, a[2].i, a[3].i, a[4].i, a[5].i, a[6].i, a[7].i);
+    return true;
+}
+NAT(G_layerQueueEx)
+{
+    (void)self; (void)ret;
+    gbitmap *b = H(gbitmap, 1);
+    if (b) tl_layer_queue_ex(a[0].j, b->px, b->w, b->h, a[2].i, a[3].i, a[4].i, a[5].i, a[6].i, a[7].i,
+                             a[8].i, a[9].i, a[10].i, a[11].i, a[12].f, a[13].i);
+    return true;
+}
+NAT(G_videoHoleRect)
+{
+    (void)self; (void)ret;
+    tl_video_hole(a[0].i, a[1].i, a[2].i, a[3].i, a[4].z);
     return true;
 }
 static const struct { const char *name, *sig; dvm_native_fn fn; } k_gfx[] = {
@@ -1619,9 +1656,12 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_gfx[] = {
     { "pathContains", "([FIIFF)Z", G_pathContains },
     { "pathLength", "([FI[F)F", G_pathLength },
     { "present", "(J)V", G_present },
+    { "presentDirty", "(JIIII)V", G_presentDirty },
+    { "videoHoleRect", "(IIIIZ)V", G_videoHoleRect },
     { "awaitReusable", "(J)V", G_awaitReusable },
     { "layerBegin", "()V", G_layerBegin },
     { "layerQueue", "(JJIIIIII)V", G_layerQueue },
+    { "layerQueueEx", "(JJIIIIIIIIIIFI)V", G_layerQueueEx },
     { "layerCommit", "()V", G_layerCommit },
     { NULL, NULL, NULL },
 };

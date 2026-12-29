@@ -642,7 +642,7 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void dispatchDrawableHotspotChanged(float x, float y) {}
     public void jumpDrawablesToCurrentState() { if (mBackground != null) mBackground.jumpToCurrentState(); if (mForeground != null) mForeground.jumpToCurrentState(); }
     protected boolean verifyDrawable(Drawable who) { return who == mBackground || who == mForeground || (mOverlay != null && mOverlay.huskHas(who)); }
-    public void invalidateDrawable(Drawable d) { if (verifyDrawable(d)) invalidateHusk(); }
+    public void invalidateDrawable(Drawable d) { if (verifyDrawable(d)) invalidateHusk(null); }
     public void scheduleDrawable(Drawable who, Runnable what, long when) { if (verifyDrawable(who) && what != null) anyHandler().postAtTime(what, when); }
     public void unscheduleDrawable(Drawable who, Runnable what) { if (verifyDrawable(who) && what != null) anyHandler().removeCallbacks(what); }
     public void unscheduleDrawable(Drawable who) {}
@@ -968,20 +968,51 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
 
     // ---- drawing
     /* As Android's invalidateInternal: the rectangle forms do not call the overridable invalidate(), which subclasses often
-       override to invalidate their drawables (whose invalidateSelf comes back through invalidateDrawable) */
-    private void invalidateHusk() {
+       override to invalidate their drawables (whose invalidateSelf comes back through invalidateDrawable).
+       The dirty rectangle is kept, not dropped: it is turned into screen coordinates here (the one place that knows this
+       view's place in its window) and handed to the root, which merges it and redraws only that region. Anything whose
+       old pixels are not inside the reported rectangle -- a transform on this view or an ancestor, so the axis-aligned
+       rectangle would be wrong -- falls back to a full redraw, as does every structural change (invalidateParent). */
+    private void invalidateHusk(Rect local) {
         mPrivateFlags |= PFLAG_DIRTY;
-        if (mRoot != null) mRoot.invalidate();
+        if (mRoot == null) return;
+        if (getWidth() <= 0 || getHeight() <= 0 || !hasIdentityMatrix()) { mRoot.invalidate(); return; }
+        for (View p = mParent; p != null; p = p.mParent) if (!p.hasIdentityMatrix()) { mRoot.invalidate(); return; }
+        int[] loc = new int[2];
+        getLocationOnScreen(loc);
+        /* a margin for what a view draws just outside its bounds (ripple, foreground, shadow fringe) */
+        int m = 32 + (int) Math.abs(getElevation());
+        Rect r;
+        if (local == null) r = new Rect(loc[0] - m, loc[1] - m, loc[0] + getWidth() + m, loc[1] + getHeight() + m);
+        else {
+            if (local.isEmpty()) { mRoot.invalidate(); return; }
+            /* the rectangle is in this view's drawing coordinates, which are scrolled */
+            r = new Rect(loc[0] + local.left - mScrollX - 2, loc[1] + local.top - mScrollY - 2,
+                         loc[0] + local.right - mScrollX + 2, loc[1] + local.bottom - mScrollY + 2);
+        }
+        mRoot.invalidateRect(r);
     }
-    public void invalidate() { invalidateHusk(); }
-    public void invalidate(Rect dirty) { invalidateHusk(); }
-    public void invalidate(int l, int t, int r, int b) { invalidateHusk(); }
+    public void invalidate() { invalidateHusk(null); }
+    public void invalidate(Rect dirty) { invalidateHusk(dirty); }
+    public void invalidate(int l, int t, int r, int b) { invalidateHusk(new Rect(l, t, r, b)); }
+    /* Structural: visibility, alpha, transform, position, elevation, a running animation. The pixels this view used to
+       cover are not known here, so the next frame is a full redraw. */
     void invalidateParent() { if (mRoot != null) mRoot.invalidate(); }
-    public void postInvalidate() { if (mRoot != null) mRoot.invalidateFromAnyThread(); }
-    public void postInvalidate(int l, int t, int r, int b) { postInvalidate(); }
+    public void postInvalidate() { postInvalidateHusk(null); }
+    public void postInvalidate(int l, int t, int r, int b) { postInvalidateHusk(new Rect(l, t, r, b)); }
+    private void postInvalidateHusk(Rect local) {
+        if (mRoot == null) return;
+        if (Looper.myLooper() == Looper.getMainLooper()) { invalidateHusk(local); return; }
+        /* Off the main thread the view's place cannot be read safely. Tell the root a change of unknown extent is
+           coming (so a frame drawn before the runnable below is a full one, never a dirty one missing this), then
+           report the rectangle on the main thread for the frames after. */
+        husk.ViewRoot root = mRoot;
+        root.invalidateUnknown();
+        post(() -> { invalidateHusk(local); root.invalidateUnknownDone(); });
+    }
     public void postInvalidateDelayed(long ms) { postDelayed(this::invalidate, ms); }
     public void postInvalidateOnAnimation() { postInvalidate(); }
-    public void postInvalidateOnAnimation(int l, int t, int r, int b) { postInvalidate(); }
+    public void postInvalidateOnAnimation(int l, int t, int r, int b) { postInvalidate(l, t, r, b); }
     public void invalidateDrawableHusk() { invalidate(); }
     protected void onDraw(Canvas c) {}
     protected void dispatchDraw(Canvas c) {}

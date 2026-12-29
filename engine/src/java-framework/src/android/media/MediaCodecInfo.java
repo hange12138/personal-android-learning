@@ -145,7 +145,11 @@ public final class MediaCodecInfo {
         public boolean isRegular() { return true; }
         public boolean isFormatSupported(MediaFormat f) {
             if (f == null) return false;
+            /* Gear interception: a blocked private/software/AV1 gear is never "supported", even on a
+               CodecCapabilities an app built itself via createFromProfileLevel for that mime. */
+            if (MediaCodecList.isBlocked("isFormatSupported", mMime)) return false;
             String m = f.getString(MediaFormat.KEY_MIME);
+            if (MediaCodecList.isBlocked("isFormatSupported", m)) return false;
             if (m != null && !m.equalsIgnoreCase(mMime)) return false;
             for (String feat : new String[] { FEATURE_SecurePlayback, FEATURE_TunneledPlayback }) if (f.containsKey("feature-" + feat) && f.getInteger("feature-" + feat) != 0) return false;
             if (mVideo != null) return mVideo.supportsFormat(f);

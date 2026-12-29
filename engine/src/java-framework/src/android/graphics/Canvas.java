@@ -19,6 +19,25 @@ public class Canvas {
     public long huskNative() { return mNative; }
     /** Husk: this canvas is ViewRoot's screen bitmap; RenderNodes may go to the GPU compositor. */
     public boolean huskScreen;
+    /** Husk, screen canvas only, set by ViewRoot for each window it draws:
+     *  huskDirty      the dirty rectangle being redrawn, in screen pixels, or null for a
+     *                 full redraw. The canvas is already clipped to it; RenderNode uses
+     *                 it to tell "outside the dirty area" (replay last frame's GPU layer)
+     *                 from "inside" (queue afresh), and sets huskDirtyAbort when a layer
+     *                 cannot be reproduced exactly, so ViewRoot redoes the frame in full
+     *                 before anything is presented.
+     *  huskWindowZ    index of the window being drawn in ViewRoot's stack (0 = bottom).
+     *  huskAbove      flattened screen rectangles (l,t,r,b)* of the visible windows above
+     *                 this one, or null. A GPU layer under one of them would be drawn by
+     *                 the compositor over that window's UI, so it stays on the CPU path.
+     *  huskDimAbove   a window above dims everything behind it; same consequence.
+     *  huskLayerSeq   per-window counter giving GPU layers their in-window draw order. */
+    public Rect huskDirty;
+    public boolean huskDirtyAbort;
+    public int huskWindowZ;
+    public int[] huskAbove;
+    public boolean huskDimAbove;
+    public int huskLayerSeq;
     public Bitmap huskBitmap() { return mBitmap; }
 
     public void setBitmap(Bitmap b) {

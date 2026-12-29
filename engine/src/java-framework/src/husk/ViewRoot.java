@@ -23,6 +23,40 @@ public final class ViewRoot implements ViewParent {
     private static int sImeBottom;
     private static ViewRoot sTouchTarget;
 
+    /* ---- dirty-region redraw ----
+     * invalidate rectangles arrive in screen pixels (View.invalidateHusk) and are merged
+     * into sDirty. A frame is redrawn clipped to the dirty region only when everything
+     * that could make the retained pixels wrong is known not to have happened; otherwise
+     * it is a full redraw, exactly as before. Full when: a structural invalidation
+     * (sDirtyFull: visibility/alpha/transform/position/animation, window add/remove,
+     * layout, insets, hole change), an off-thread invalidation whose rectangle has not
+     * arrived yet (sDirtyUnknown), the window stack's shape changed, a WebView is in the
+     * tree, the screen bitmap is new/resized, the dirty union covers too much of the
+     * screen to be worth clipping, or a GPU layer could not be reproduced in the dirty
+     * frame (Canvas.huskDirtyAbort, decided before present, so the frame is redone full).
+     * The three screen bitmaps rotate, so the bitmap being drawn into holds the frame
+     * from three presents ago: the redraw region is the union of this frame's dirty
+     * region and the previous two frames', which is exactly where the desired picture
+     * can differ from the retained one. Outside it the retained pixels are already the
+     * desired ones, GPU layers and the video hole included (both are re-queued /
+     * re-latched every frame regardless). */
+    private static final Rect sDirty = new Rect();
+    private static boolean sDirtyFull = true;
+    private static int sDirtyUnknown;
+    private static final Rect sDirtyPrev1 = new Rect(), sDirtyPrev2 = new Rect();
+    private static final boolean[] sBufferValid = new boolean[3];
+    private static long sWindowSignature;
+    private static boolean sHasWebView;
+    private static String sHoleSignature = "";
+    private static final boolean DIRTY_STATS = System.getenv("TL_DIRTY_STATS") != null;
+    private static final boolean NO_DIRTY = System.getenv("TL_NO_DIRTY") != null;
+    /* frame accounting for the meter: full, dirty, dirty-aborted-to-full, and why full */
+    public static final int FSTAT_FULL = 0, FSTAT_DIRTY = 1, FSTAT_ABORT = 2, FSTAT_WHY_STRUCT = 3,
+        FSTAT_WHY_COVER = 4, FSTAT_WHY_WINDOW = 5, FSTAT_WHY_HOLE = 6, FSTAT_WHY_WEB = 7, FSTAT_COUNT = 8;
+    private static final long[] sFrameStats = new long[FSTAT_COUNT];
+    public static long[] huskFrameStats() { return sFrameStats.clone(); }
+    private static void markFull() { sDirtyFull = true; }
+
     final View mView;
     WindowManager.LayoutParams mLp;
     private int mX, mY, mW, mH;
@@ -59,6 +93,7 @@ public final class ViewRoot implements ViewParent {
         r.attach();
         android.webkit.WebView.huskWindowsChanged();
         if (r.mHasFocus) for (ViewRoot o : sRoots) if (o != r && o.mHasFocus && r.focusable()) { o.mHasFocus = false; o.mView.dispatchWindowFocusChanged(false); o.mObserver.huskWindowFocus(false); }
+        markFull();
         scheduleFrame();
         return r;
     }
@@ -76,6 +111,13 @@ public final class ViewRoot implements ViewParent {
         sTouchTarget = null;
         sGLScreen = false;
         sImeBottom = 0;
+        /* no retained pixels, layers or holes may leak into the next app */
+        sDirty.setEmpty(); sDirtyPrev1.setEmpty(); sDirtyPrev2.setEmpty();
+        sDirtyFull = true; sDirtyUnknown = 0;
+        java.util.Arrays.fill(sBufferValid, false);
+        sWindowSignature = 0; sHasWebView = false; sHoleSignature = "";
+        Gfx.layerReset();
+        for (android.view.SurfaceView sv : android.view.SurfaceView.huskHoleViews()) sv.huskConsumePendingHide();
     }
     public static void huskGLTakesScreen() {
         if (sGLScreen) return;
@@ -147,9 +189,10 @@ public final class ViewRoot implements ViewParent {
                 if (o.focusable()) { if (!o.mHasFocus) { o.mHasFocus = true; o.mView.dispatchWindowFocusChanged(true); o.mObserver.huskWindowFocus(true); } break; }
             }
         }
+        markFull();
         scheduleFrame();
     }
-    public void setLayoutParams(WindowManager.LayoutParams lp) { mLp.copyFrom(lp); mView.setLayoutParams(mLp); mLayoutRequested = true; scheduleFrame(); }
+    public void setLayoutParams(WindowManager.LayoutParams lp) { mLp.copyFrom(lp); mView.setLayoutParams(mLp); mLayoutRequested = true; markFull(); scheduleFrame(); }
     public WindowManager.LayoutParams layoutParams() { return mLp; }
     private boolean focusable() { return (mLp.flags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0; }
 
@@ -171,10 +214,32 @@ public final class ViewRoot implements ViewParent {
     public int windowY() { return mY; }
     public KeyEvent.DispatcherState keyDispatcherState() { return mKeyState; }
     public void keepScreenOn(boolean on) {}
-    public void invalidate() { scheduleFrame(); }
-    public void invalidateFromAnyThread() { if (Looper.myLooper() == Looper.getMainLooper()) scheduleFrame(); else mainHandler().post(ViewRoot::scheduleFrame); }
-    public void requestLayout() { mLayoutRequested = true; scheduleFrame(); }
-    public void requestApplyInsets() { mInsetsDirty = true; mLayoutRequested = true; scheduleFrame(); }
+    /** A structural change: the next frame is a full redraw. */
+    public void invalidate() { markFull(); scheduleFrame(); }
+    public void invalidateFromAnyThread() { invalidateFullFromAnyThread(); }
+    public void invalidateFullFromAnyThread() {
+        if (Looper.myLooper() == Looper.getMainLooper()) invalidate();
+        else mainHandler().post(() -> invalidate());
+    }
+    /** A content change inside a screen rectangle: merge it into the dirty region. */
+    public void invalidateRect(Rect screen) {
+        if (screen == null || screen.isEmpty()) { invalidate(); return; }
+        sDirty.union(screen);
+        scheduleFrame();
+    }
+    public void invalidateRectFromAnyThread(Rect screen) {
+        if (Looper.myLooper() == Looper.getMainLooper()) invalidateRect(screen);
+        else { Rect copy = new Rect(screen); mainHandler().post(() -> invalidateRect(copy)); }
+    }
+    /** An off-thread invalidation whose rectangle is on its way (View.postInvalidate):
+     *  frames drawn before it lands are full, never dirty-but-missing-this. */
+    public void invalidateUnknown() {
+        if (Looper.myLooper() == Looper.getMainLooper()) { sDirtyUnknown++; scheduleFrame(); }
+        else mainHandler().post(() -> { sDirtyUnknown++; scheduleFrame(); });
+    }
+    public void invalidateUnknownDone() { if (sDirtyUnknown > 0) sDirtyUnknown--; }
+    public void requestLayout() { mLayoutRequested = true; markFull(); scheduleFrame(); }
+    public void requestApplyInsets() { mInsetsDirty = true; mLayoutRequested = true; markFull(); scheduleFrame(); }
     public WindowInsets insets() { return mWindowInsets; }
     public int systemUi() { return mSystemUi; }
     public void systemUiChanged(int v) { mSystemUi = v; requestApplyInsets(); if (mSysUiTold >= 0) tellSystemUi(); }
@@ -283,6 +348,7 @@ public final class ViewRoot implements ViewParent {
         }
         if (!mLayoutRequested && !mView.isLayoutRequested()) return;
         mLayoutRequested = false;
+        markFull(); /* anything may have moved */
         mInLayout = true;
         try {
             int ws, hs;
@@ -329,49 +395,199 @@ public final class ViewRoot implements ViewParent {
             if (mView.findFocus() == null && mView instanceof ViewGroup) { /* the first focusable view takes focus when it asks; nothing forced */ }
         }
     }
+    private static long windowSignature(ArrayList<ViewRoot> roots) {
+        long h = roots.size();
+        for (ViewRoot r : roots) {
+            h = h * 31 + r.mX; h = h * 31 + r.mY; h = h * 31 + r.mW; h = h * 31 + r.mH;
+            h = h * 31 + r.mView.getVisibility(); h = h * 31 + r.mLp.type; h = h * 31 + r.mLp.flags;
+            h = h * 31 + Float.floatToIntBits(r.mLp.alpha); h = h * 31 + Float.floatToIntBits(r.mLp.dimAmount);
+            if (r.mRemoved) h = h * 31 + 1;
+        }
+        return h;
+    }
+    private static boolean treeHasWebView(View v) {
+        if (v instanceof android.webkit.WebView) return true;
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) if (treeHasWebView(g.getChildAt(i))) return true;
+        }
+        return false;
+    }
+
     private static void drawAll(ArrayList<ViewRoot> roots) {
         int sw = screenW(), sh = screenH();
-        // Double-buffered: present() borrows the bitmap's pixels (no whole-frame copy), so alternate
+        // Triple-buffered: present() borrows the bitmap's pixels (no whole-frame copy), so rotate
         // three screen bitmaps and never redraw into the one the render thread may still be uploading.
         sScreenIndex = (sScreenIndex + 1) % sScreens.length;
+        boolean freshBuffer = false;
         if (sScreens[sScreenIndex] == null || sScreens[sScreenIndex].getWidth() != sw || sScreens[sScreenIndex].getHeight() != sh) {
             if (sCanvases[sScreenIndex] != null) sCanvases[sScreenIndex].huskRelease();
             sScreens[sScreenIndex] = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888);
             sCanvases[sScreenIndex] = new Canvas(sScreens[sScreenIndex]);
+            sBufferValid[sScreenIndex] = false;
+            freshBuffer = true;
         }
         Bitmap sScreen = sScreens[sScreenIndex];
         Canvas sCanvas = sCanvases[sScreenIndex];
         sCanvas.huskScreen = true;
+        /* Take this frame's dirty state now: invalidations raised while drawing (animations,
+           Compose) belong to the next frame and must not be cleared with this one. */
+        Rect frameDirty = new Rect(sDirty);
+        boolean frameFull = sDirtyFull;
+        sDirty.setEmpty();
+        sDirtyFull = false;
+
+        /* Snapshot the video/GL holes before anything draws: their state and rectangles are
+           part of this frame, decided once, and latched to native with its present below. */
+        ArrayList<android.view.SurfaceView> holes = android.view.SurfaceView.huskHoleViews();
+        StringBuilder holeSig = new StringBuilder();
+        Rect holeRect = new Rect();
+        Rect videoHoleRect = null;
+        for (android.view.SurfaceView sv : holes) {
+            boolean hole = sv.huskBeginFrame();
+            if (hole && sv.huskHoleRect(holeRect)) {
+                if (sv.huskIsVideo() && videoHoleRect == null) videoHoleRect = new Rect(holeRect);
+                holeSig.append(System.identityHashCode(sv)).append(sv.huskIsVideo() ? 'v' : 'g').append(':')
+                    .append(holeRect.left).append(',').append(holeRect.top).append(',')
+                    .append(holeRect.right).append(',').append(holeRect.bottom).append(';');
+            } else if (hole) holeSig.append(System.identityHashCode(sv)).append(":nosize;");
+        }
+        boolean holeChanged = !holeSig.toString().equals(sHoleSignature);
+        long winSig = windowSignature(roots);
+        boolean windowChanged = winSig != sWindowSignature;
+        if (frameFull || windowChanged || freshBuffer) {
+            sHasWebView = false;
+            for (ViewRoot r : roots) if (!r.mRemoved && treeHasWebView(r.mView)) { sHasWebView = true; break; }
+        }
+
+        Rect redraw = new Rect(frameDirty);
+        redraw.union(sDirtyPrev1);
+        redraw.union(sDirtyPrev2);
+        if (!redraw.intersect(0, 0, sw, sh)) redraw.setEmpty();
+        long cover = (long) redraw.width() * redraw.height();
+        int why = 0;
+        if (NO_DIRTY || frameFull || sDirtyUnknown > 0 || freshBuffer || !sBufferValid[sScreenIndex] || frameDirty.isEmpty())
+            why = FSTAT_WHY_STRUCT;
+        else if (windowChanged) why = FSTAT_WHY_WINDOW;
+        else if (holeChanged) why = FSTAT_WHY_HOLE;
+        else if (sHasWebView) why = FSTAT_WHY_WEB;
+        else if (cover * 20 > (long) sw * sh * 9) why = FSTAT_WHY_COVER; /* over 45% of the screen */
+        boolean full = why != 0;
+        if (full) redraw.set(0, 0, sw, sh);
+
+        boolean drew = drawWindows(roots, sScreen, sCanvas, sw, sh, full ? null : redraw);
+        if (!full && sCanvas.huskDirtyAbort) {
+            /* A GPU layer could not be reproduced exactly in the dirty frame. Nothing has
+               been presented yet, so redo the whole frame; the retained pixels outside the
+               dirty region are simply overwritten with the same picture. */
+            sFrameStats[FSTAT_ABORT]++;
+            full = true;
+            redraw.set(0, 0, sw, sh);
+            drew = drawWindows(roots, sScreen, sCanvas, sw, sh, null);
+        }
+        sFrameStats[full ? FSTAT_FULL : FSTAT_DIRTY]++;
+        if (why != 0) sFrameStats[why]++;
+        if (DIRTY_STATS && (sFrameStats[FSTAT_FULL] + sFrameStats[FSTAT_DIRTY]) % 300 == 0)
+            android.util.Log.d("DirtyStats", "full=" + sFrameStats[FSTAT_FULL] + " dirty=" + sFrameStats[FSTAT_DIRTY]
+                + " abort=" + sFrameStats[FSTAT_ABORT] + " struct=" + sFrameStats[FSTAT_WHY_STRUCT]
+                + " cover=" + sFrameStats[FSTAT_WHY_COVER] + " window=" + sFrameStats[FSTAT_WHY_WINDOW]
+                + " hole=" + sFrameStats[FSTAT_WHY_HOLE] + " web=" + sFrameStats[FSTAT_WHY_WEB]);
+
+        /* The hole rectangle goes to native with this frame, before the present it belongs
+           to, so the compositor can swap hole and UI bitmap in the same composite. With no
+           hole, say so: a stale native video layer must not outlive its covering frame. */
+        /* native has one video layer today, so the first video hole is latched; GL holes
+           are not video and must not be latched as one */
+        if (videoHoleRect != null)
+            Gfx.videoHole(videoHoleRect.left, videoHoleRect.top, videoHoleRect.width(), videoHoleRect.height(), true);
+        else if (holeChanged || !sHoleSignature.isEmpty()) Gfx.videoHole(0, 0, 0, 0, false);
+
+        Gfx.layerCommit();
+        Gfx.layerFrameCommit();
+        boolean any = drew;
+        if (any || sPresentedAny) {
+            if (!(any && !full && Gfx.present2(sScreen.huskNative(), redraw.left, redraw.top, redraw.right, redraw.bottom)))
+                Gfx.present(any ? sScreen.huskNative() : 0);
+        }
+        sPresentedAny = any;
+        /* Only now may a hidden video/GL layer actually go away: the frame covering its
+           hole has been presented. */
+        for (android.view.SurfaceView sv : holes) { sv.huskEndFrame(); if (sv.huskPendingHide()) sv.huskConsumePendingHide(); }
+
+        sBufferValid[sScreenIndex] = any;
+        sWindowSignature = winSig;
+        sHoleSignature = holeSig.toString();
+        sDirtyPrev2.set(sDirtyPrev1);
+        if (full || !any) sDirtyPrev1.set(0, 0, sw, sh); else sDirtyPrev1.set(frameDirty);
+        if (!any) sDirtyFull = true;
+    }
+
+    /** Draw every window into the screen bitmap, full (dirty == null) or clipped to the
+     *  dirty rectangle with only that region erased first. Returns whether any window drew. */
+    private static boolean drawWindows(ArrayList<ViewRoot> roots, Bitmap sScreen, Canvas sCanvas, int sw, int sh, Rect dirty) {
         Gfx.layerBegin();
+        Gfx.layerFrameBegin();
         Gfx.awaitReusable(sScreen.huskNative());
-        sScreen.eraseColor(0);
-        int gen = sScreen.getGenerationId();
+        sCanvas.huskDirty = dirty;
+        sCanvas.huskDirtyAbort = false;
+        if (dirty == null) sScreen.eraseColor(0);
+        else {
+            int save = sCanvas.save();
+            sCanvas.clipRect(dirty);
+            sCanvas.drawColor(0, PorterDuff.Mode.CLEAR);
+            sCanvas.restoreToCount(save);
+        }
         Paint dim = null;
         boolean drew = false;
-        for (ViewRoot r : roots) {
+        for (int i = 0; i < roots.size(); i++) {
+            ViewRoot r = roots.get(i);
             if (r.mRemoved || r.mView.getVisibility() != View.VISIBLE) continue;
+            /* What is above this window, for RenderNode's layer suppression: the visible
+               windows over it and whether one of them dims everything behind it. */
+            int aboveCount = 0;
+            boolean dimAbove = false;
+            for (int j = i + 1; j < roots.size(); j++) {
+                ViewRoot a = roots.get(j);
+                if (a.mRemoved || a.mView.getVisibility() != View.VISIBLE) continue;
+                aboveCount++;
+                if ((a.mLp.flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0 && a.mLp.dimAmount > 0) dimAbove = true;
+            }
+            int[] above = aboveCount == 0 ? null : new int[aboveCount * 4];
+            int k = 0;
+            for (int j = i + 1; j < roots.size(); j++) {
+                ViewRoot a = roots.get(j);
+                if (a.mRemoved || a.mView.getVisibility() != View.VISIBLE) continue;
+                above[k++] = a.mX; above[k++] = a.mY; above[k++] = a.mX + a.mW; above[k++] = a.mY + a.mH;
+            }
+            sCanvas.huskWindowZ = i;
+            sCanvas.huskAbove = above;
+            sCanvas.huskDimAbove = dimAbove;
+            sCanvas.huskLayerSeq = 0;
             if ((r.mLp.flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0 && r.mLp.dimAmount > 0) {
                 if (dim == null) dim = new Paint();
                 dim.setColor(Color.argb(Math.round(Math.min(1, r.mLp.dimAmount) * 0.6f * 255), 0, 0, 0));
+                int save = sCanvas.save();
+                if (dirty != null) sCanvas.clipRect(dirty);
                 sCanvas.drawRect(0, 0, sw, sh, dim);
+                sCanvas.restoreToCount(save);
             }
             int save = sCanvas.save();
             sCanvas.translate(r.mX, r.mY);
             sCanvas.clipRect(0, 0, r.mW, r.mH);
+            if (dirty != null) sCanvas.clipRect(dirty.left - r.mX, dirty.top - r.mY, dirty.right - r.mX, dirty.bottom - r.mY);
             if (r.mLp.alpha < 1f) sCanvas.saveLayerAlpha(0, 0, r.mW, r.mH, Math.round(r.mLp.alpha * 255));
             drew = true;
             try (Processes.Scope ignored = Processes.enter(Processes.owner(r.mView.getContext()))) {
                 r.mView.draw(sCanvas);
             } catch (RuntimeException e) {
                 android.util.Log.e("ViewRoot", "drawing the window threw", e);
+                sCanvas.huskDirtyAbort = true; /* a half-drawn dirty frame is never presented */
             }
             sCanvas.restoreToCount(save);
         }
-        // a window drawn counts even when its drawing left the generation alone (the screen must lose a closed dialog)
-        boolean any = drew || sScreen.getGenerationId() != gen;
-        Gfx.layerCommit();
-        if (any || sPresentedAny) Gfx.present(any ? sScreen.huskNative() : 0);
-        sPresentedAny = any;
+        sCanvas.huskAbove = null;
+        sCanvas.huskDimAbove = false;
+        return drew;
     }
 
     // ---- input
@@ -471,8 +687,10 @@ public final class ViewRoot implements ViewParent {
     // ---- ViewParent (the root of a window has no parent view)
     public boolean isLayoutRequested() { return mLayoutRequested; }
     public void requestTransparentRegion(View child) {}
-    public void invalidateChild(View child, Rect r) { scheduleFrame(); }
-    public ViewParent invalidateChildInParent(int[] loc, Rect r) { scheduleFrame(); return null; }
+    /* View.invalidateHusk reports the rectangle itself; these parent-chain forms carry no
+       trustworthy screen rectangle (ViewGroup drops it), so they are structural. */
+    public void invalidateChild(View child, Rect r) { invalidate(); }
+    public ViewParent invalidateChildInParent(int[] loc, Rect r) { invalidate(); return null; }
     public ViewParent getParent() { return null; }
     public void requestChildFocus(View child, View focused) { setFocused(focused); }
     public void recomputeViewAttributes(View child) {}

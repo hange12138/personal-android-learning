@@ -71,4 +71,106 @@ public final class Gfx {
     public static native void layerBegin();
     public static native void layerQueue(long id, long bm, int generation, int x, int y, int dw, int dh, int alpha);
     public static native void layerCommit();
+
+    /* ---- optional compositor extensions (native side may not have them yet) ----
+     * Every entry point below is reached only through its Java wrapper, which catches
+     * UnsatisfiedLinkError once, remembers, and reports "not available" so the caller can
+     * fall back to the plain path above. That keeps this file safe to merge before, or
+     * independently of, the native implementation.
+     *
+     * layerQueueEx: like layerQueue, plus
+     *   clipL/T/R/B  scissor rectangle in screen pixels (the layer quad is clipped to it;
+     *                an empty rectangle means "no scissor" only if clipR<=clipL is never
+     *                passed that way by Java: Java always passes a real rectangle)
+     *   radius       rounded-corner clip radius in screen pixels, 0 = square corners;
+     *                the quad's corners outside the rounded rect are discarded (SDF)
+     *   z            draw order: (windowIndex << 24) | sequenceInWindow, ascending.
+     *                Native should draw layers in z order and, once it can split the UI
+     *                bitmap per window, interleave window i's layers under window i+1's
+     *                UI. Until then Java suppresses GPU layers that a higher window (or
+     *                its dim) overlaps, so drawing all layers over the UI bitmap stays
+     *                correct for the popups/dialogs case.
+     *   dw/dh        may be negative: the destination is still (x, y, |dw|, |dh|) but the
+     *                texture is mirrored on that axis (negative view scale).
+     * presentDirty: present(), with the only rectangle of bm that changed since the frame
+     *   before last-but-two was drawn into it (the triple-buffer union ViewRoot computed);
+     *   native may upload just that band and skip its whole-frame memcmp. The rectangle is
+     *   a superset of the change, never a subset.
+     * videoHoleRect: the SurfaceView video hole for the UI frame about to be presented:
+     *   screen rectangle + visible. Native must apply it atomically with that present()
+     *   (same composite), i.e. latch it and swap it in together with the UI bitmap, so a
+     *   frame never shows the hole without the video layer under it (or vice versa) and
+     *   the video rectangle follows layout/scroll in the same frame as the hole moves.
+     *   visible=false (w/h ignored) hides the video layer with that frame.
+     */
+    private static native void layerQueueEx(long id, long bm, int generation, int x, int y, int dw, int dh, int alpha,
+                                            int clipL, int clipT, int clipR, int clipB, float radius, int z);
+    private static native void presentDirty(long bm, int l, int t, int r, int b);
+    private static native void videoHoleRect(int x, int y, int w, int h, boolean visible);
+
+    private static boolean sNoLayerEx, sNoPresentDirty, sNoVideoHole;
+
+    /** True when the layer was queued through the extended entry point. */
+    public static boolean layerQueue2(long id, long bm, int generation, int x, int y, int dw, int dh, int alpha,
+                                      int clipL, int clipT, int clipR, int clipB, float radius, int z) {
+        if (sNoLayerEx) return false;
+        try {
+            layerQueueEx(id, bm, generation, x, y, dw, dh, alpha, clipL, clipT, clipR, clipB, radius, z);
+            return true;
+        } catch (UnsatisfiedLinkError e) { sNoLayerEx = true; return false; }
+    }
+    public static boolean layerExAvailable() { return !sNoLayerEx; }
+
+    /** True when presentDirty took the frame; false means the caller must present() it. */
+    public static boolean present2(long bm, int l, int t, int r, int b) {
+        if (sNoPresentDirty) return false;
+        try { presentDirty(bm, l, t, r, b); return true; }
+        catch (UnsatisfiedLinkError e) { sNoPresentDirty = true; return false; }
+    }
+
+    /** Best effort: latch the video hole for the next present(). No-op without native support. */
+    public static void videoHole(int x, int y, int w, int h, boolean visible) {
+        if (sNoVideoHole) return;
+        try { videoHoleRect(x, y, w, h, visible); }
+        catch (UnsatisfiedLinkError e) { sNoVideoHole = true; }
+    }
+
+    /* ---- last committed frame's GPU layers, remembered on the Java side ----
+     * A dirty-region frame still has to queue every GPU layer (the compositor's list is
+     * per frame), including layers the dirty clip does not touch and whose parent clip
+     * can therefore no longer be read back from the clipped canvas. For those, the
+     * exact parameters of the last committed frame are replayed; RenderNode only does
+     * that when the layer's rectangle and generation are unchanged, and aborts the
+     * dirty frame to a full redraw otherwise. layerBegin() must reset the native list
+     * (it is called again on abort), and the Java lists below mirror that.
+     */
+    public static final class Layer {
+        public long id, bm;
+        public int generation, x, y, dw, dh, alpha, clipL, clipT, clipR, clipB, z;
+        public float radius;
+        public boolean ex;
+        /* clipL..clipB is the real parent clip (read in a full frame), not a dirty-cut
+           approximation; only then may a later dirty frame reuse it as the scissor. */
+        public boolean clipKnown;
+    }
+    private static final java.util.HashMap<Long, Layer> sLayerPrev = new java.util.HashMap<>();
+    private static final java.util.HashMap<Long, Layer> sLayerCur = new java.util.HashMap<>();
+
+    /** The layer as queued in the last committed frame, or null. */
+    public static Layer layerPrevious(long id) { return sLayerPrev.get(id); }
+    public static int layerPreviousCount() { return sLayerPrev.size(); }
+
+    /** Record a layer queued this frame (called by RenderNode after a successful queue). */
+    public static void layerRecord(Layer l) { sLayerCur.put(l.id, l); }
+
+    /** Begin (or, on dirty-abort, restart) the Java mirror of the frame's layer list. */
+    public static void layerFrameBegin() { sLayerCur.clear(); }
+    /** The frame was committed: its layers become the replayable previous set. */
+    public static void layerFrameCommit() {
+        sLayerPrev.clear();
+        sLayerPrev.putAll(sLayerCur);
+        sLayerCur.clear();
+    }
+    /** Session end: no layer may be replayed into the next app. */
+    public static void layerReset() { sLayerPrev.clear(); sLayerCur.clear(); }
 }

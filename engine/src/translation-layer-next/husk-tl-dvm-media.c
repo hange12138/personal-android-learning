@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "husk-tl-dvm-internal.h"
 
@@ -59,6 +60,9 @@ typedef struct codec {
     long dropped;
     int width, height;
     long decoded, failed;
+    /* metering (low-frequency log; see vt_out and M_destroy) */
+    long submits, flushes, session_reuses, session_rebuilds, last_report;
+    int64_t submit_ns, submit_max_ns;
     /* audio */
     AudioConverterRef conv;
     AudioStreamBasicDescription in, out;
@@ -68,6 +72,7 @@ typedef struct codec {
 } codec;
 
 static bool trace_on(void) { static int t = -1; if (t < 0) t = getenv("TL_MEDIA_TRACE") != NULL; return t; }
+static int64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec; }
 
 /* ---- video ---- */
 
@@ -115,6 +120,16 @@ static void vt_out(void *ref, void *src, OSStatus st, VTDecodeInfoFlags fl, CVIm
     f->next = *p; *p = f; c->nsorted++;
     release_sorted(c, REORDER);
     c->decoded++;
+    /* Decode metering, one line per 300 decoded frames (~10 s at 30 fps): submit time is the
+       queue-thread cost of handing an access unit to VideoToolbox (decode itself is async),
+       plus the counters that say whether frames are being lost or the session rebuilt. */
+    if (c->decoded - c->last_report >= 300) {
+        c->last_report = c->decoded;
+        tl_log_line("media: %s metering: %ld decoded, %ld failed, %ld dropped, queue %d, submit avg %lld us max %lld us, flushes %ld, session reused %ld rebuilt %ld",
+                    c->kind == K_AVC ? "H.264" : "HEVC", c->decoded, c->failed, c->dropped, c->nready + c->nsorted,
+                    c->submits ? (long long)(c->submit_ns / c->submits / 1000) : 0,
+                    (long long)(c->submit_max_ns / 1000), c->flushes, c->session_reuses, c->session_rebuilds);
+    }
     pthread_mutex_unlock(&c->lock);
 }
 
@@ -123,23 +138,38 @@ static void session_drop(codec *c)
     if (c->vt) { VTDecompressionSessionWaitForAsynchronousFrames(c->vt); VTDecompressionSessionInvalidate(c->vt); CFRelease(c->vt); c->vt = NULL; }
 }
 
+/* Build a format description from the current parameter sets and point the decoder at it,
+   reusing the VTDecompressionSession whenever it can accept the new description (seek/flush
+   never reach here at all; an episode switch or a parameter-set change with the same profile
+   and dimensions reuses, only a genuinely incompatible change rebuilds). The old description
+   and session stay untouched until the new description exists, so a refused parameter set
+   cannot strand the codec with a live session and no format to submit under. */
 static bool session_make(codec *c)
 {
-    if (c->fmt) { CFRelease(c->fmt); c->fmt = NULL; }
+    CMVideoFormatDescriptionRef fmt = NULL;
     OSStatus st;
     if (c->kind == K_AVC) {
         if (!c->sps.n || !c->pps.n) return false;
         const uint8_t *ps[2] = { c->sps.d, c->pps.d }; size_t sz[2] = { c->sps.n, c->pps.n };
-        st = CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, ps, sz, 4, &c->fmt);
+        st = CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, ps, sz, 4, &fmt);
     } else {
         if (!c->vps.n || !c->sps.n || !c->pps.n) return false;
         const uint8_t *ps[3] = { c->vps.d, c->sps.d, c->pps.d }; size_t sz[3] = { c->vps.n, c->sps.n, c->pps.n };
-        st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, 3, ps, sz, 4, NULL, &c->fmt);
+        st = CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, 3, ps, sz, 4, NULL, &fmt);
     }
-    if (st != noErr) { tl_log_line("media: the stream's parameter sets were refused (%d)", (int)st); c->fmt = NULL; return false; }
-    CGSize dims = CMVideoFormatDescriptionGetPresentationDimensions(c->fmt, true, false);
+    if (st != noErr || !fmt) { tl_log_line("media: the stream's parameter sets were refused (%d), keeping previous session", (int)st); return false; }
+    CGSize dims = CMVideoFormatDescriptionGetPresentationDimensions(fmt, true, false);
     c->width = (int)dims.width; c->height = (int)dims.height;
-    if (c->vt && VTDecompressionSessionCanAcceptFormatDescription(c->vt, c->fmt)) return true;
+    if (c->vt && VTDecompressionSessionCanAcceptFormatDescription(c->vt, fmt)) {
+        if (c->fmt) CFRelease(c->fmt);
+        c->fmt = fmt;
+        c->session_reuses++;
+        tl_log_line("media: %s decoder session reused for %dx%d (reuse %ld)", c->kind == K_AVC ? "H.264" : "HEVC",
+                    c->width, c->height, c->session_reuses);
+        return true;
+    }
+    if (c->fmt) CFRelease(c->fmt);
+    c->fmt = fmt;
     session_drop(c);
     int fmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;  /* 420v: 1.5 B/px vs BGRA 4, VT native output */
     CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &fmt);
@@ -149,7 +179,9 @@ static bool session_make(codec *c)
     st = VTDecompressionSessionCreate(NULL, c->fmt, NULL, dest, &cb, &c->vt);
     CFRelease(dest); CFRelease(n);
     if (st != noErr) { tl_log_line("media: no decoder session (%d)", (int)st); c->vt = NULL; return false; }
-    tl_log_line("media: %s decoder for %dx%d", c->kind == K_AVC ? "H.264" : "HEVC", c->width, c->height);
+    c->session_rebuilds++;
+    tl_log_line("media: %s decoder for %dx%d (session build %ld)", c->kind == K_AVC ? "H.264" : "HEVC",
+                c->width, c->height, c->session_rebuilds);
     return true;
 }
 
@@ -209,30 +241,52 @@ static void video_drain(codec *c)
     pthread_mutex_lock(&c->lock); release_sorted(c, 0); pthread_mutex_unlock(&c->lock);
 }
 
+static OSStatus submit_au(codec *c, const uint8_t *out, size_t len, int64_t pts)
+{
+    CMBlockBufferRef bb = NULL; CMSampleBufferRef sb = NULL;
+    OSStatus st = CMBlockBufferCreateWithMemoryBlock(NULL, NULL, len, NULL, NULL, 0, len, kCMBlockBufferAssureMemoryNowFlag, &bb);
+    if (st == noErr) st = CMBlockBufferReplaceDataBytes(out, bb, 0, len);
+    CMSampleTimingInfo tm = { kCMTimeInvalid, CMTimeMake(pts, 1000000), kCMTimeInvalid };
+    size_t ss = len;
+    if (st == noErr) st = CMSampleBufferCreateReady(NULL, bb, c->fmt, 1, 1, &tm, 1, &ss, &sb);
+    if (st == noErr) {
+        VTDecodeInfoFlags info = 0;
+        st = VTDecompressionSessionDecodeFrame(c->vt, sb, 0, NULL, &info);
+    }
+    if (sb) CFRelease(sb);
+    if (bb) CFRelease(bb);
+    return st;
+}
+
 static void video_decode(codec *c, const uint8_t *d, size_t n, int64_t pts, int flags)
 {
     nal_walk w = { c, NULL, 0, 0 };
     each_nal(d, n, take_nal, &w);
     if (c->params_changed) {
         c->params_changed = false;
-        if ((c->vt || c->fmt) && c->vt) video_drain(c);
+        /* Drain before a possible rebuild so no frame decoded under the old parameter sets is
+           delivered after frames from the new ones; session_make then reuses the session if it
+           can accept the new description. Identical repeated parameter sets never set
+           params_changed (blob_set compares bytes), so steady playback pays nothing here. */
+        if (c->vt) video_drain(c);
         session_make(c);
     }
-    if (w.len && c->vt) {
-        CMBlockBufferRef bb = NULL; CMSampleBufferRef sb = NULL;
-        OSStatus st = CMBlockBufferCreateWithMemoryBlock(NULL, NULL, w.len, NULL, NULL, 0, w.len, kCMBlockBufferAssureMemoryNowFlag, &bb);
-        if (st == noErr) st = CMBlockBufferReplaceDataBytes(w.out, bb, 0, w.len);
-        CMSampleTimingInfo tm = { kCMTimeInvalid, CMTimeMake(pts, 1000000), kCMTimeInvalid };
-        size_t ss = w.len;
-        if (st == noErr) st = CMSampleBufferCreateReady(NULL, bb, c->fmt, 1, 1, &tm, 1, &ss, &sb);
-        if (st == noErr) {
-            VTDecodeInfoFlags info = 0;
-            st = VTDecompressionSessionDecodeFrame(c->vt, sb, 0, NULL, &info);
-            if (st != noErr) { c->failed++; if (c->failed < 4 || c->trace) tl_log_line("media: decode refused (%d)", (int)st); }
-            if (st == kVTInvalidSessionErr) { session_drop(c); session_make(c); }
+    if (w.len && c->vt && c->fmt) {
+        int64_t t0 = mono_ns();
+        OSStatus st = submit_au(c, w.out, w.len, pts);
+        if (st == kVTInvalidSessionErr) {
+            /* The session died under us (e.g. media services reset): rebuild once and resubmit
+               this access unit instead of silently losing it -- a lost reference frame corrupts
+               every following frame until the next keyframe. */
+            tl_log_line("media: decoder session invalidated, rebuilding and resubmitting frame");
+            session_drop(c);
+            if (session_make(c) && c->vt) st = submit_au(c, w.out, w.len, pts);
         }
-        if (sb) CFRelease(sb);
-        if (bb) CFRelease(bb);
+        int64_t dt = mono_ns() - t0;
+        pthread_mutex_lock(&c->lock);
+        c->submits++; c->submit_ns += dt; if (dt > c->submit_max_ns) c->submit_max_ns = dt;
+        pthread_mutex_unlock(&c->lock);
+        if (st != noErr) { c->failed++; if (c->failed < 4 || c->trace) tl_log_line("media: decode refused (%d)", (int)st); }
     }
     free(w.out);
     if (flags & FLAG_EOS) video_drain(c);
@@ -328,10 +382,28 @@ static int kind_of(const char *mime)
 NAT(M_supported)
 {
     (void)self;
-    int k = kind_of(tl_jni_string(a[0].l));
+    const char *mime = tl_jni_string(a[0].l);
+    int k = kind_of(mime);
     bool ok = k == K_AVC || k == K_AAC || k == K_MP3;
     if (k == K_HEVC) {
         if (__builtin_available(macOS 10.13, iOS 11.0, *)) ok = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC);
+    }
+    if (mime && !strcasecmp(mime, "video/av01")) {
+        /* AV1 chip gate, probed for the log only: A17 Pro+ silicon reports AV1 hardware decode
+           here, older chips do not -- but there is no AV1 decode path in this file yet (no OBU
+           parsing, no AV1 format description), so AV1 is not advertised on any chip. Advertising
+           it before the path exists would strand apps on a decoder that cannot decode; refusing
+           makes them pick the HEVC/AVC gear. When the path lands, gate the advertisement on
+           exactly this query. */
+        static bool logged;
+        if (!logged) {
+            logged = true;
+            bool hw = false;
+            if (__builtin_available(macOS 10.13, iOS 11.0, *)) hw = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1);
+            tl_log_line("media: AV1 hardware decode on this chip: %s; AV1 not advertised (no AV1 decode path yet)",
+                        hw ? "yes" : "no");
+        }
+        ok = false;
     }
     *ret = Z(ok);
     return true;
@@ -479,7 +551,13 @@ NAT(M_presentFrame)
     (void)self;
     frame *f = (frame *)(uintptr_t)a[0].j;
     if (!f) { *ret = Z(false); return true; }
-    if (!tl_video_present(f->pb, a[1].i, a[2].i, a[3].i, a[4].i)) { *ret = Z(false); return true; }
+    if (!tl_video_present(f->pb, a[1].i, a[2].i, a[3].i, a[4].i)) {
+        /* Frame stays Java-owned on failure (it falls back to renderFrame and frees it); log
+           once so a silent permanent fallback to the Bitmap path is visible. */
+        static bool logged;
+        if (!logged) { logged = true; tl_log_line("media: presentFrame refused (not 420v or bad rect), falling back to Bitmap path"); }
+        *ret = Z(false); return true;
+    }
     free(f);            /* pixel buffer ownership moved to the compositor */
     *ret = Z(true);
     return true;
@@ -500,6 +578,11 @@ NAT(M_flush)
 {
     (void)self; (void)ret;
     codec *c = C;
+    c->flushes++;
+    /* Seek/flush reuses the session: it is never dropped here. Delayed frames are forced out
+       and waited for, then discarded by drop_outputs, so no pre-seek frame can surface after
+       the seek point; the next access unit (a keyframe, as players seek to sync samples)
+       resets the reference pictures inside the same session. */
     if (c->vt) { VTDecompressionSessionFinishDelayedFrames(c->vt); VTDecompressionSessionWaitForAsynchronousFrames(c->vt); }
     if (c->conv) AudioConverterReset(c->conv);
     drop_outputs(c);
@@ -516,7 +599,9 @@ NAT(M_destroy)
     if (c->fmt) CFRelease(c->fmt);
     if (c->conv) AudioConverterDispose(c->conv);
     free(c->vps.d); free(c->sps.d); free(c->pps.d);
-    if (c->trace) tl_log_line("media: codec closed after %ld outputs, %ld failures", c->decoded, c->failed);
+    tl_log_line("media: codec closed: %ld outputs, %ld failures, %ld dropped, %ld flushes, session reused %ld rebuilt %ld, submit avg %lld us",
+                c->decoded, c->failed, c->dropped, c->flushes, c->session_reuses, c->session_rebuilds,
+                c->submits ? (long long)(c->submit_ns / c->submits / 1000) : 0);
     pthread_mutex_destroy(&c->lock);
     free(c);
     return true;

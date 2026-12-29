@@ -579,6 +579,76 @@ typedef int32_t EGLint;
 
 static int64_t now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec; }
 
+/* ---- frame metering (ALink-style buckets): swap-to-swap intervals bucketed, per-stage costs
+ * (UI upload, video upload, layer composite, swap) summed overall and for slow frames, layer
+ * hit/miss counters. One summary line every ~5 s of presented frames. There is no perf
+ * interface for the Java-app path (husk_unity_perf covers the Unity/Cocos/GM/Godot engines),
+ * so this logs, and tl_compositor_perf_snapshot below exposes the last window for a future
+ * host fps readout. All PF fields are render-thread only; the counters other threads bump
+ * are atomic. */
+static atomic_ulong g_layer_hit, g_layer_upload, g_layer_miss, g_layer_stale, g_layer_drop;
+static atomic_ullong g_video_upload_ns;
+static atomic_ulong g_perf_fps_x10, g_perf_mean_us, g_perf_max_us;
+static struct {
+    int64_t last_swap, report_at;
+    unsigned frames, bucket[5];                 /* <8, 8-16, 16-33, 33-50, >50 ms */
+    int64_t sum_ui, sum_vid, sum_lay, sum_swap, sum_comp, max_comp;
+    unsigned slow;                              /* composite over one 60 Hz frame */
+    int64_t slow_ui, slow_vid, slow_lay, slow_swap;
+    unsigned holds, hold_timeouts;
+    unsigned long dropped_ticks;
+    int pace_div, good_windows;                 /* thermal governor: 1, 2 or 4 (120->60->30) */
+} PF = { .pace_div = 1 };
+void tl_compositor_perf_snapshot(double *fps, double *mean_ms, double *max_ms)
+{
+    if (fps) *fps = atomic_load(&g_perf_fps_x10) / 10.0;
+    if (mean_ms) *mean_ms = atomic_load(&g_perf_mean_us) / 1000.0;
+    if (max_ms) *max_ms = atomic_load(&g_perf_max_us) / 1000.0;
+}
+static void pf_frame(int64_t ui_ns, int64_t vid_ns, int64_t lay_ns, int64_t swap_ns, int64_t comp_ns)
+{
+    int64_t now = now_ns();
+    if (PF.last_swap) {
+        int64_t iv = now - PF.last_swap;
+        PF.bucket[iv < 8000000ll ? 0 : iv < 16000000ll ? 1 : iv < 33000000ll ? 2 : iv < 50000000ll ? 3 : 4]++;
+    }
+    PF.last_swap = now;
+    PF.frames++;
+    PF.sum_ui += ui_ns; PF.sum_vid += vid_ns; PF.sum_lay += lay_ns; PF.sum_swap += swap_ns; PF.sum_comp += comp_ns;
+    if (comp_ns > PF.max_comp) PF.max_comp = comp_ns;
+    if (comp_ns > 16666666ll) { PF.slow++; PF.slow_ui += ui_ns; PF.slow_vid += vid_ns; PF.slow_lay += lay_ns; PF.slow_swap += swap_ns; }
+    if (!PF.report_at) { PF.report_at = now; return; }
+    if (now - PF.report_at < 5000000000ll || PF.frames < 30) return;
+    double secs = (now - PF.report_at) / 1e9, n = PF.frames;
+    atomic_store(&g_perf_fps_x10, (unsigned long)(n / secs * 10));
+    atomic_store(&g_perf_mean_us, (unsigned long)(PF.sum_comp / n / 1000));
+    atomic_store(&g_perf_max_us, (unsigned long)(PF.max_comp / 1000));
+    unsigned long hit = atomic_exchange(&g_layer_hit, 0), up = atomic_exchange(&g_layer_upload, 0);
+    unsigned long miss = atomic_exchange(&g_layer_miss, 0), stale = atomic_exchange(&g_layer_stale, 0);
+    unsigned long drop = atomic_exchange(&g_layer_drop, 0);
+    double sn = PF.slow ? PF.slow : 1;
+    tl_log_line("perf: %.1f fps pace/%d iv<8:%u 8-16:%u 16-33:%u 33-50:%u >50:%u | avg ms ui %.2f vid %.2f lay %.2f swap %.2f comp %.2f max %.2f | slow %u (ui %.2f vid %.2f lay %.2f swap %.2f) | layers hit %lu up %lu miss %lu stale %lu drop %lu | hold %u timeout %u dropped-ticks %lu",
+        n / secs, PF.pace_div, PF.bucket[0], PF.bucket[1], PF.bucket[2], PF.bucket[3], PF.bucket[4],
+        PF.sum_ui / n / 1e6, PF.sum_vid / n / 1e6, PF.sum_lay / n / 1e6, PF.sum_swap / n / 1e6,
+        PF.sum_comp / n / 1e6, PF.max_comp / 1e6, PF.slow,
+        PF.slow_ui / sn / 1e6, PF.slow_vid / sn / 1e6, PF.slow_lay / sn / 1e6, PF.slow_swap / sn / 1e6,
+        hit, up, miss, stale, drop, PF.holds, PF.hold_timeouts, PF.dropped_ticks);
+    /* Thermal governor on our own composite cost (not content fps: a 30 fps video is not
+     * heat). Sustained slow composites step the pacing down 120->60->30; two clean windows
+     * step it back up. No ObjC thermalState from this C file: frame time is the proxy. */
+    if (PF.slow * 10 > PF.frames * 3 && PF.pace_div < 4) {
+        PF.pace_div *= 2; PF.good_windows = 0;
+        tl_log_line("perf: composite slow in %u/%u frames, pacing down to /%d", PF.slow, PF.frames, PF.pace_div);
+    } else if (PF.slow * 20 < PF.frames && PF.pace_div > 1) {
+        if (++PF.good_windows >= 2) { PF.pace_div /= 2; PF.good_windows = 0; tl_log_line("perf: pacing back up to /%d", PF.pace_div); }
+    } else PF.good_windows = 0;
+    PF.report_at = now; PF.frames = 0; PF.slow = 0;
+    memset(PF.bucket, 0, sizeof(PF.bucket));
+    PF.sum_ui = PF.sum_vid = PF.sum_lay = PF.sum_swap = PF.sum_comp = PF.max_comp = 0;
+    PF.slow_ui = PF.slow_vid = PF.slow_lay = PF.slow_swap = 0;
+    PF.holds = PF.hold_timeouts = 0; PF.dropped_ticks = 0;
+}
+
 static void log_pending(const char *where)
 {
     char buf[600];
@@ -588,7 +658,7 @@ static void log_pending(const char *where)
 
 /* ---- the view system's frame, drawn over whatever the app's GL drew (its own context, so the app's GL state is never touched) */
 
-bool tl_ui_frame_take(const uint8_t **px, int *w, int *h, bool *any);
+bool tl_ui_frame_take(const uint8_t **px, int *w, int *h, bool *any, int dirty[4], bool *has_dirty);
 void tl_ui_frame_done(void);
 bool tl_ui_has_frame(void);
 void tl_ui_frame_reset(void);
@@ -688,6 +758,28 @@ static void ov_upload(overlay *o, const uint8_t *px, int w, int h)
     memcpy(o->shadow + (size_t)y0 * row, px + (size_t)y0 * row, (size_t)(y1 - y0 + 1) * row);
 }
 
+/* Dirty-band present (husk.Gfx.presentDirty): Java already knows the only rows that
+ * changed (triple-buffer union), so upload that band directly and skip the whole-frame
+ * memcmp. Falls back to the full path when the texture/shadow is not established. */
+static void ov_upload_dirty(overlay *o, const uint8_t *px, int w, int h, int l, int t, int r, int b)
+{
+    (void)l; (void)r;               /* band upload is full-width rows; rect is a superset */
+    if (o->tw != w || o->th != h || !o->shadow) { ov_upload(o, px, w, h); return; }
+    if (t < 0) t = 0;
+    if (b > h) b = h;
+    if (b <= t) return;
+    void (*bindTex)(uint32_t, uint32_t) = gl_fn("glBindTexture");
+    void (*texSub)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, const void *) = gl_fn("glTexSubImage2D");
+    void (*activeTex)(uint32_t) = gl_fn("glActiveTexture");
+    void (*pixelStore)(uint32_t, int32_t) = gl_fn("glPixelStorei");
+    activeTex(0x84C0);
+    bindTex(0x0DE1, o->tex);
+    pixelStore(0x0CF5, 4);
+    size_t row = (size_t)w * 4;
+    texSub(0x0DE1, 0, 0, t, w, b - t, 0x1908, 0x1401, px + (size_t)t * row);
+    memcpy(o->shadow + (size_t)t * row, px + (size_t)t * row, (size_t)(b - t) * row);
+    /* shadow_valid unchanged: if it was stale outside the band it stays stale. */
+}
 static void ov_draw(overlay *o, int vw, int vh)
 {
     void (*viewport)(int32_t, int32_t, int32_t, int32_t) = gl_fn("glViewport");
@@ -728,6 +820,12 @@ typedef struct {
     int x, y, w, h;                 /* destination rect in screen pixels */
     bool on, bt709;
     uint64_t seq, shown;
+    /* The SurfaceView hole as latched by Java for the UI frame being presented
+     * (husk.Gfx.videoHoleRect). The hole rectangle is layout truth; the rect a
+     * decoded frame carries is a release-time snapshot. Pending latches apply
+     * atomically with the next fresh UI frame in the render loop. */
+    int hx, hy, hw, hh;
+    bool hole_valid, hole_visible, hole_pending;
 } video_layer;
 static video_layer V = { PTHREAD_MUTEX_INITIALIZER };
 
@@ -747,9 +845,36 @@ bool tl_video_present(void *pbv, int x, int y, int w, int h)
     if (mtx) CFRelease(mtx);
     pthread_mutex_lock(&V.lk);
     if (V.pb) CVPixelBufferRelease(V.pb);
-    V.pb = pb; V.x = x; V.y = y; V.w = w; V.h = h; V.bt709 = bt709; V.on = true; V.seq++;
+    V.pb = pb; V.bt709 = bt709; V.on = true; V.seq++;
+    if (V.hole_valid && V.hole_visible && V.hw > 0 && V.hh > 0) { V.x = V.hx; V.y = V.hy; V.w = V.hw; V.h = V.hh; }
+    else { V.x = x; V.y = y; V.w = w; V.h = h; }
     pthread_mutex_unlock(&V.lk);
     return true;
+}
+/* Java latches the video hole for the UI frame it is about to present. */
+void tl_video_hole(int x, int y, int w, int h, bool visible)
+{
+    pthread_mutex_lock(&V.lk);
+    V.hx = x; V.hy = y; V.hw = w; V.hh = h;
+    V.hole_visible = visible; V.hole_valid = true; V.hole_pending = true;
+    pthread_mutex_unlock(&V.lk);
+}
+/* Render thread, when a fresh UI frame is taken: the latched hole takes effect in
+ * the same composite as that frame, so hole and video layer never disagree. */
+static void video_hole_apply(void)
+{
+    pthread_mutex_lock(&V.lk);
+    if (V.hole_pending) {
+        V.hole_pending = false;
+        if (!V.hole_visible) {
+            if (V.pb) { CVPixelBufferRelease(V.pb); V.pb = NULL; }
+            if (V.on) { V.on = false; V.seq++; }
+        } else if (V.on && V.hw > 0 && V.hh > 0
+                   && (V.x != V.hx || V.y != V.hy || V.w != V.hw || V.h != V.hh)) {
+            V.x = V.hx; V.y = V.hy; V.w = V.hw; V.h = V.hh; V.seq++;
+        }
+    }
+    pthread_mutex_unlock(&V.lk);
 }
 void tl_video_hide(void)
 {
@@ -759,6 +884,12 @@ void tl_video_hide(void)
     pthread_mutex_unlock(&V.lk);
 }
 static uint64_t video_seq(void) { pthread_mutex_lock(&V.lk); uint64_t q = V.seq; pthread_mutex_unlock(&V.lk); return q; }
+static void video_state(bool *on, int *x, int *y, int *w, int *h)
+{
+    pthread_mutex_lock(&V.lk);
+    *on = V.on; *x = V.x; *y = V.y; *w = V.w; *h = V.h;
+    pthread_mutex_unlock(&V.lk);
+}
 
 typedef struct {
     uint32_t prog, vbo, ytex, uvtex;
@@ -791,9 +922,13 @@ static void video_gl_init(video_gl *g)
     bindBuf(0x8892, g->vbo);
     bufData(0x8892, sizeof(quad), quad, 0x88E4);
 }
-/* Upload one plane honouring its row stride (GL_UNPACK_ROW_LENGTH is ES3; ES2 ANGLE accepts it
- * as an extension enum, and rows are usually tightly packed after clean-rect crop -- when the
- * stride differs we upload row by row into a preallocated texture). */
+/* Upload one plane honouring its row stride. CVOpenGLESTextureCache cannot bind these planes:
+ * it needs an EAGLContext, and this context is ANGLE's EGL context on the host layer, so the
+ * planes still upload -- but in one texSubImage when GL_UNPACK_ROW_LENGTH (0x0CF2, core in
+ * ES3, GL_EXT_unpack_subimage in ES2) is accepted. Support is probed from the extension /
+ * version strings once and verified with glGetError on first use; any error disables it and
+ * the upload is redone row by row, so a driver that silently ignores the enum cannot corrupt
+ * the picture unnoticed beyond that one checked frame. */
 static void plane_upload(uint32_t tex, const uint8_t *base, int w, int h, size_t stride, uint32_t format, int *tw, int *th)
 {
     void (*bindTex)(uint32_t, uint32_t) = gl_fn("glBindTexture");
@@ -811,7 +946,29 @@ static void plane_upload(uint32_t tex, const uint8_t *base, int w, int h, size_t
         *tw = w; *th = h;
     }
     if ((int)stride == w * bpp) texSub(0x0DE1, 0, 0, 0, w, h, format, 0x1401, base);
-    else for (int y = 0; y < h; y++) texSub(0x0DE1, 0, 0, y, w, 1, format, 0x1401, base + (size_t)y * stride);
+    else {
+        static int row_length_ok = -1;          /* render thread only */
+        if (row_length_ok < 0) {
+            const unsigned char *(*getString)(uint32_t) = gl_fn("glGetString");
+            const char *ext = getString ? (const char *)getString(0x1F03) : NULL;   /* GL_EXTENSIONS */
+            const char *ver = getString ? (const char *)getString(0x1F02) : NULL;   /* GL_VERSION */
+            row_length_ok = (ext && strstr(ext, "GL_EXT_unpack_subimage"))
+                         || (ver && strstr(ver, "OpenGL ES 3")) ? 1 : 0;
+            tl_log_line("video: GL_UNPACK_ROW_LENGTH %s (%s)", row_length_ok ? "available" : "not offered",
+                        ver ? ver : "no version string");
+        }
+        bool done = false;
+        if (row_length_ok && stride % (size_t)bpp == 0) {
+            int32_t (*getError)(void) = gl_fn("glGetError");
+            if (getError) getError();           /* drain, so the check below is this upload's */
+            pixelStore(0x0CF2, (int32_t)(stride / (size_t)bpp));    /* GL_UNPACK_ROW_LENGTH, in pixels */
+            texSub(0x0DE1, 0, 0, 0, w, h, format, 0x1401, base);
+            pixelStore(0x0CF2, 0);
+            if (getError && getError()) { row_length_ok = 0; tl_log_line("video: row-length upload rejected, row by row from now on"); }
+            else done = true;
+        }
+        if (!done) for (int y = 0; y < h; y++) texSub(0x0DE1, 0, 0, y, w, 1, format, 0x1401, base + (size_t)y * stride);
+    }
     pixelStore(0x0CF5, 4);
 }
 static void video_draw(video_gl *g, int vw, int vh)
@@ -828,6 +985,7 @@ static void video_draw(video_gl *g, int vw, int vh)
         int cx = (int)r.origin.x, cy = (int)r.origin.y;
         int cw = (int)r.size.width, ch = (int)r.size.height;
         if (cw <= 0 || ch <= 0) { cx = cy = 0; cw = (int)CVPixelBufferGetWidth(pb); ch = (int)CVPixelBufferGetHeight(pb); }
+        int64_t up_t0 = now_ns();
         const uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
         const uint8_t *uvp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
         void (*activeTex)(uint32_t) = gl_fn("glActiveTexture");
@@ -839,6 +997,7 @@ static void video_draw(video_gl *g, int vw, int vh)
             plane_upload(g->uvtex, uvp + (size_t)(cy / 2) * CVPixelBufferGetBytesPerRowOfPlane(pb, 1) + (cx & ~1),
                          cw / 2, ch / 2, CVPixelBufferGetBytesPerRowOfPlane(pb, 1), 0x190A, &g->uvw, &g->uvh);
             g->uploaded = seq;
+            atomic_fetch_add(&g_video_upload_ns, (unsigned long long)(now_ns() - up_t0));
         }
         CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     }
@@ -875,22 +1034,58 @@ static void video_draw(video_gl *g, int vw, int vh)
     viewport(0, 0, vw, vh);
 }
 
-/* RenderNode GPU layers: queued by Java during drawAll, committed with the UI frame. */
-#define MAX_LAYERS 64
+/* RenderNode GPU layers: queued by Java during drawAll, committed with the UI frame.
+ * The arrays grow to a cap instead of dropping past a fixed 64 (a dropped layer is a hole
+ * in the picture, Java has already returned); past the cap the overflow is counted and
+ * reported in the perf line rather than vanishing silently. */
+#define MAX_LAYERS 256
 typedef struct {
     int64_t id;
     uint8_t *px;                    /* copied pixels, only when generation changed (pending upload) */
     int w, h, gen;
     int x, y, dw, dh;               /* destination rect (translation/scale applied in Java) */
     int alpha;
+    int clipL, clipT, clipR, clipB; /* scissor in screen pixels, when has_clip */
+    float radius;                   /* rounded-corner clip radius in screen pixels, 0 = square */
+    int z;                          /* draw order: (windowIndex << 24) | sequenceInWindow */
+    bool has_clip, flipx, flipy;    /* flip: negative dw/dh from Java (mirrored node) */
     bool used;
 } layer_item;
 static struct {
     pthread_mutex_t lk;
-    layer_item items[MAX_LAYERS]; int n;            /* committed frame */
-    layer_item pending[MAX_LAYERS]; int npending;   /* being queued by the UI thread */
+    layer_item *items; int n, cap;                  /* committed frame */
+    layer_item *pending; int npending, capp;        /* being queued by the UI thread */
     uint64_t seq;
 } LY = { PTHREAD_MUTEX_INITIALIZER };
+/* Which (id, generation, size) the render thread actually holds as a texture. This is the
+ * single source of truth both sides consult: tl_layer_queue copies pixels unless the texture
+ * is resident, and layers_draw updates residency under the same lock when it uploads or
+ * evicts. Before, queue consulted the committed frame while eviction consulted texture age,
+ * so an evicted layer whose generation never changed was never re-sent and silently vanished. */
+static struct { int64_t id; int gen, w, h; bool valid; } g_resident[MAX_LAYERS];
+static bool resident_has(int64_t id, int gen, int w, int h)   /* LY.lk held */
+{
+    for (int k = 0; k < MAX_LAYERS; k++)
+        if (g_resident[k].valid && g_resident[k].id == id)
+            return g_resident[k].gen == gen && g_resident[k].w == w && g_resident[k].h == h;
+    return false;
+}
+static void resident_set(int64_t id, int gen, int w, int h)   /* LY.lk held */
+{
+    int slot = -1;
+    for (int k = 0; k < MAX_LAYERS; k++) {
+        if (g_resident[k].valid && g_resident[k].id == id) { slot = k; break; }
+        if (!g_resident[k].valid && slot < 0) slot = k;
+    }
+    if (slot < 0) return;
+    g_resident[slot].id = id; g_resident[slot].gen = gen;
+    g_resident[slot].w = w; g_resident[slot].h = h; g_resident[slot].valid = true;
+}
+static void resident_clear(int64_t id)                        /* LY.lk held */
+{
+    for (int k = 0; k < MAX_LAYERS; k++)
+        if (g_resident[k].valid && g_resident[k].id == id) g_resident[k].valid = false;
+}
 void tl_layer_begin(void)
 {
     pthread_mutex_lock(&LY.lk);
@@ -899,18 +1094,32 @@ void tl_layer_begin(void)
     pthread_mutex_unlock(&LY.lk);
 }
 /* px is borrowed; copied only when (id, generation, size) is new to the committed frame. */
-void tl_layer_queue(int64_t id, const uint8_t *px, int w, int h, int gen, int x, int y, int dw, int dh, int alpha)
+static void layer_queue_common(int64_t id, const uint8_t *px, int w, int h, int gen, int x, int y, int dw, int dh, int alpha,
+                               bool has_clip, int clipL, int clipT, int clipR, int clipB, float radius, int z)
 {
-    if (!px || w <= 0 || h <= 0 || dw <= 0 || dh <= 0) return;
+    if (!px || w <= 0 || h <= 0 || dw == 0 || dh == 0) return;
     pthread_mutex_lock(&LY.lk);
-    if (LY.npending < MAX_LAYERS) {
+    if (LY.npending >= MAX_LAYERS) atomic_fetch_add(&g_layer_drop, 1);
+    else {
+        if (LY.npending == LY.capp) {
+            int cap = LY.capp ? LY.capp * 2 : 64;
+            layer_item *grown = realloc(LY.pending, sizeof(layer_item) * (size_t)cap);
+            if (grown) { LY.pending = grown; LY.capp = cap; }
+        }
+        if (LY.npending == LY.capp) { atomic_fetch_add(&g_layer_drop, 1); pthread_mutex_unlock(&LY.lk); return; }
         layer_item *it = &LY.pending[LY.npending++];
         memset(it, 0, sizeof(*it));
         it->id = id; it->w = w; it->h = h; it->gen = gen;
-        it->x = x; it->y = y; it->dw = dw; it->dh = dh; it->alpha = alpha; it->used = true;
-        bool cached = false;
-        for (int i = 0; i < LY.n; i++)
-            if (LY.items[i].id == id && LY.items[i].gen == gen && LY.items[i].w == w && LY.items[i].h == h) cached = true;
+        it->x = x; it->y = y; it->alpha = alpha; it->used = true;
+        it->flipx = dw < 0; it->flipy = dh < 0;
+        it->dw = dw < 0 ? -dw : dw; it->dh = dh < 0 ? -dh : dh;
+        it->has_clip = has_clip; it->clipL = clipL; it->clipT = clipT; it->clipR = clipR; it->clipB = clipB;
+        it->radius = radius; it->z = z;
+        /* Pixels are needed unless the texture is resident at this generation, or an
+         * earlier item in this same pending frame already carries them. */
+        bool cached = resident_has(id, gen, w, h);
+        for (int i = 0; !cached && i + 1 < LY.npending; i++)
+            if (LY.pending[i].id == id && LY.pending[i].gen == gen && LY.pending[i].w == w && LY.pending[i].h == h && LY.pending[i].px) cached = true;
         if (!cached) {
             it->px = malloc((size_t)w * h * 4);
             if (it->px) memcpy(it->px, px, (size_t)w * h * 4);
@@ -918,12 +1127,30 @@ void tl_layer_queue(int64_t id, const uint8_t *px, int w, int h, int gen, int x,
     }
     pthread_mutex_unlock(&LY.lk);
 }
+void tl_layer_queue(int64_t id, const uint8_t *px, int w, int h, int gen, int x, int y, int dw, int dh, int alpha)
+{
+    layer_queue_common(id, px, w, h, gen, x, y, dw, dh, alpha, false, 0, 0, 0, 0, 0, 0);
+}
+/* Extended queue (husk.Gfx.layerQueueEx): scissor clip, rounded-corner radius, z order,
+ * negative dw/dh for mirrored nodes. */
+void tl_layer_queue_ex(int64_t id, const uint8_t *px, int w, int h, int gen, int x, int y, int dw, int dh, int alpha,
+                       int clipL, int clipT, int clipR, int clipB, float radius, int z)
+{
+    layer_queue_common(id, px, w, h, gen, x, y, dw, dh, alpha, true, clipL, clipT, clipR, clipB, radius, z);
+}
 void tl_layer_commit(void)
 {
     pthread_mutex_lock(&LY.lk);
     for (int i = 0; i < LY.n; i++) free(LY.items[i].px);
-    memcpy(LY.items, LY.pending, sizeof(layer_item) * (size_t)LY.npending);
-    LY.n = LY.npending; LY.npending = 0;
+    if (LY.cap < LY.npending) {
+        layer_item *grown = realloc(LY.items, sizeof(layer_item) * (size_t)LY.npending);
+        if (grown) { LY.items = grown; LY.cap = LY.npending; }
+    }
+    int n = LY.npending < LY.cap ? LY.npending : LY.cap;
+    if (n < LY.npending) atomic_fetch_add(&g_layer_drop, (unsigned long)(LY.npending - n));
+    if (n > 0) memcpy(LY.items, LY.pending, sizeof(layer_item) * (size_t)n);
+    for (int i = n; i < LY.npending; i++) free(LY.pending[i].px);
+    LY.n = n; LY.npending = 0;
     LY.seq++;
     pthread_mutex_unlock(&LY.lk);
 }
@@ -931,21 +1158,84 @@ static uint64_t layer_seq(void) { pthread_mutex_lock(&LY.lk); uint64_t q = LY.se
 void tl_compositor_reset(void)
 {
     tl_video_hide();
+    pthread_mutex_lock(&V.lk);
+    V.hole_valid = V.hole_visible = V.hole_pending = false;
+    pthread_mutex_unlock(&V.lk);
     pthread_mutex_lock(&LY.lk);
     for (int i = 0; i < LY.n; i++) free(LY.items[i].px);
     for (int i = 0; i < LY.npending; i++) free(LY.pending[i].px);
     LY.n = LY.npending = 0; LY.seq++;
+    memset(g_resident, 0, sizeof(g_resident));  /* textures may outlive the session; residency must not */
     pthread_mutex_unlock(&LY.lk);
 }
 typedef struct { int64_t id; uint32_t tex; int w, h, gen; uint64_t last; } layer_tex;
+/* Mirrored quads: same strip, positions flipped on the mirrored axis so the texture
+ * coordinates the vertex shader derives from position run the other way. */
+static uint32_t g_flip_vbo[4];      /* index: flipx | flipy<<1; [0] unused (overlay's own vbo) */
+static uint32_t flip_vbo(bool flipx, bool flipy)
+{
+    int idx = (flipx ? 1 : 0) | (flipy ? 2 : 0);
+    if (!idx) return 0;
+    if (!g_flip_vbo[idx]) {
+        static const float quads[4][8] = {
+            { -1,-1, 1,-1, -1,1, 1,1 },
+            {  1,-1,-1,-1,  1,1,-1,1 },
+            { -1, 1, 1, 1, -1,-1, 1,-1 },
+            {  1, 1,-1, 1,  1,-1,-1,-1 },
+        };
+        void (*genBuf)(int32_t, uint32_t *) = gl_fn("glGenBuffers");
+        void (*bindBuf)(uint32_t, uint32_t) = gl_fn("glBindBuffer");
+        void (*bufData)(uint32_t, intptr_t, const void *, uint32_t) = gl_fn("glBufferData");
+        genBuf(1, &g_flip_vbo[idx]);
+        bindBuf(0x8892, g_flip_vbo[idx]);
+        bufData(0x8892, sizeof(quads[idx]), quads[idx], 0x88E4);
+    }
+    return g_flip_vbo[idx];
+}
+/* Rounded-corner layer program: same textured quad, fragment discards outside the
+ * rounded rect (SDF in destination pixels). Created lazily; link failure falls back
+ * to the plain program (square corners) rather than losing the layer. */
+static uint32_t g_radius_prog; static bool g_radius_tried;
+static uint32_t radius_prog(void)
+{
+    if (g_radius_tried) return g_radius_prog;
+    g_radius_tried = true;
+    static const char *vs = "attribute vec2 p; varying vec2 t; void main() { t = vec2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5); gl_Position = vec4(p, 0.0, 1.0); }";
+    static const char *fs =
+        "precision mediump float; uniform sampler2D s; uniform vec2 size; uniform float radius; varying vec2 t;"
+        "void main() { vec2 p = (t - 0.5) * size; vec2 q = abs(p) - (size * 0.5 - radius);"
+        " float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;"
+        " if (d > 0.0) discard; gl_FragColor = texture2D(s, t); }";
+    uint32_t (*createProgram)(void) = gl_fn("glCreateProgram");
+    void (*attach)(uint32_t, uint32_t) = gl_fn("glAttachShader");
+    void (*bindAttrib)(uint32_t, uint32_t, const char *) = gl_fn("glBindAttribLocation");
+    void (*link)(uint32_t) = gl_fn("glLinkProgram");
+    void (*getiv)(uint32_t, uint32_t, int32_t *) = gl_fn("glGetProgramiv");
+    uint32_t prog = createProgram();
+    attach(prog, ov_shader(0x8B31, vs));
+    attach(prog, ov_shader(0x8B30, fs));
+    bindAttrib(prog, 0, "p");
+    link(prog);
+    int32_t linked = 0;
+    if (getiv) getiv(prog, 0x8B82, &linked);        /* GL_LINK_STATUS */
+    g_radius_prog = linked ? prog : 0;
+    tl_log_line("layers: rounded-corner program %s", linked ? "ready" : "failed to link, square corners");
+    return g_radius_prog;
+}
 static layer_tex g_layer_tex[MAX_LAYERS];
 static void layers_draw(overlay *o, int vw, int vh, uint64_t frame_no)
 {
     /* snapshot under lock; uploads happen with pixels still owned by LY.items */
     pthread_mutex_lock(&LY.lk);
     int n = LY.n;
-    layer_item items[MAX_LAYERS];
-    memcpy(items, LY.items, sizeof(layer_item) * (size_t)n);
+    static layer_item items[MAX_LAYERS];        /* render thread only */
+    if (n > 0) memcpy(items, LY.items, sizeof(layer_item) * (size_t)n);
+    /* Stable insertion sort by z (queue order is already near-sorted; equal z keeps it). */
+    for (int i = 1; i < n; i++) {
+        layer_item tmp = items[i]; int j = i - 1;
+        while (j >= 0 && items[j].z > tmp.z) { items[j + 1] = items[j]; j--; }
+        items[j + 1] = tmp;
+    }
     void (*viewport)(int32_t, int32_t, int32_t, int32_t) = gl_fn("glViewport");
     void (*useProgram)(uint32_t) = gl_fn("glUseProgram");
     void (*enable)(uint32_t) = gl_fn("glEnable");
@@ -979,33 +1269,77 @@ static void layers_draw(overlay *o, int vw, int vh, uint64_t frame_no)
         layer_tex *lt = NULL;
         for (int k = 0; k < MAX_LAYERS; k++) if (g_layer_tex[k].tex && g_layer_tex[k].id == it->id) lt = &g_layer_tex[k];
         if (!lt) for (int k = 0; k < MAX_LAYERS; k++) if (!g_layer_tex[k].tex) { lt = &g_layer_tex[k]; lt->id = it->id; genTex(1, &lt->tex); lt->gen = -1; break; }
-        if (!lt) continue;
+        if (!lt) { atomic_fetch_add(&g_layer_miss, 1); continue; }
         lt->last = frame_no;
         bindTex(0x0DE1, lt->tex);
         if (lt->gen != it->gen || lt->w != it->w || lt->h != it->h) {
-            if (!it->px) continue;                  /* cache was evicted but Java sent no pixels */
-            texParam(0x0DE1, 0x2801, 0x2601); texParam(0x0DE1, 0x2800, 0x2601);
-            texParam(0x0DE1, 0x2802, 0x812F); texParam(0x0DE1, 0x2803, 0x812F);
-            texImage(0x0DE1, 0, 0x1908, it->w, it->h, 0, 0x1908, 0x1401, it->px);
-            lt->w = it->w; lt->h = it->h; lt->gen = it->gen;
+            if (!it->px) {
+                /* No pixels for this generation (residency said cached, then the texture
+                 * went away): draw the stale texture rather than a hole, and clear
+                 * residency so the next queue re-sends pixels. */
+                resident_clear(it->id);
+                if (lt->w <= 0 || lt->h <= 0) { atomic_fetch_add(&g_layer_miss, 1); continue; }
+                atomic_fetch_add(&g_layer_stale, 1);
+            } else {
+                texParam(0x0DE1, 0x2801, 0x2601); texParam(0x0DE1, 0x2800, 0x2601);
+                texParam(0x0DE1, 0x2802, 0x812F); texParam(0x0DE1, 0x2803, 0x812F);
+                texImage(0x0DE1, 0, 0x1908, it->w, it->h, 0, 0x1908, 0x1401, it->px);
+                lt->w = it->w; lt->h = it->h; lt->gen = it->gen;
+                resident_set(it->id, it->gen, it->w, it->h);
+                atomic_fetch_add(&g_layer_upload, 1);
+            }
+        } else {
+            resident_set(it->id, it->gen, it->w, it->h);
+            atomic_fetch_add(&g_layer_hit, 1);
         }
         /* node alpha through the constant blend colour (premultiplied content) */
         if (blendFuncSep && blendColor) {
             blendColor(0, 0, 0, it->alpha / 255.0f);
             blendFuncSep(0x8003, 0x0303, 0x8003, 0x0303);   /* CONSTANT_ALPHA, ONE_MINUS_SRC_ALPHA */
         }
+        uint32_t fvbo = flip_vbo(it->flipx, it->flipy);
+        bindBuf(0x8892, fvbo ? fvbo : o->vbo);
+        attrPtr(0, 2, 0x1406, 0, 0, NULL);
+        if (it->has_clip) {
+            void (*scissor)(int32_t, int32_t, int32_t, int32_t) = gl_fn("glScissor");
+            int cl = it->clipL < 0 ? 0 : it->clipL, ct = it->clipT < 0 ? 0 : it->clipT;
+            int cr = it->clipR > vw ? vw : it->clipR, cb = it->clipB > vh ? vh : it->clipB;
+            if (cr > cl && cb > ct && scissor) { enable(0x0C11); scissor(cl, vh - cb, cr - cl, cb - ct); }
+            else if (scissor) { enable(0x0C11); scissor(0, 0, 0, 0); }   /* fully clipped away */
+        }
+        uint32_t rp = it->radius > 0 ? radius_prog() : 0;
+        if (rp) {
+            int32_t (*getLoc)(uint32_t, const char *) = gl_fn("glGetUniformLocation");
+            void (*uniform2f)(int32_t, float, float) = gl_fn("glUniform2f");
+            void (*uniform1f)(int32_t, float) = gl_fn("glUniform1f");
+            useProgram(rp);
+            if (uniform2f) uniform2f(getLoc(rp, "size"), (float)it->dw, (float)it->dh);
+            if (uniform1f) uniform1f(getLoc(rp, "radius"), it->radius);
+        }
         viewport(it->x, vh - it->y - it->dh, it->dw, it->dh);
         draw(0x0005, 0, 4);
+        if (rp) useProgram(o->prog);
+        if (it->has_clip) disable(0x0C11);
     }
     if (n > 0) viewport(0, 0, vw, vh);
+    /* Evict textures unused for a while -- never one in the frame just drawn, and residency
+     * is cleared under the lock so the next queue for that id re-sends pixels instead of
+     * trusting a texture that is gone. Deletion itself stays on the render thread. */
+    uint32_t evict[MAX_LAYERS]; int nevict = 0;
+    for (int k = 0; k < MAX_LAYERS; k++) {
+        if (!g_layer_tex[k].tex || frame_no <= g_layer_tex[k].last + 600) continue;
+        bool in_frame = false;
+        for (int i = 0; i < n; i++) if (items[i].id == g_layer_tex[k].id) in_frame = true;
+        if (in_frame) continue;
+        resident_clear(g_layer_tex[k].id);
+        evict[nevict++] = g_layer_tex[k].tex;
+        memset(&g_layer_tex[k], 0, sizeof(g_layer_tex[k]));
+    }
     pthread_mutex_unlock(&LY.lk);
-    /* evict textures unused for a while (deleted on the render thread, their owner) */
-    void (*delTex)(int32_t, const uint32_t *) = gl_fn("glDeleteTextures");
-    for (int k = 0; k < MAX_LAYERS; k++)
-        if (g_layer_tex[k].tex && frame_no > g_layer_tex[k].last + 600) {
-            delTex(1, &g_layer_tex[k].tex);
-            memset(&g_layer_tex[k], 0, sizeof(g_layer_tex[k]));
-        }
+    if (nevict > 0) {
+        void (*delTex)(int32_t, const uint32_t *) = gl_fn("glDeleteTextures");
+        if (delTex) delTex(nevict, evict);
+    }
 }
 
 /* ---- EGL for the app's own threads (a GLSurfaceView copied into the app, an engine's GL thread, EGL14 users)
@@ -1310,6 +1644,17 @@ static void *gl_main(void *arg)
     pthread_mutex_unlock(&E2.lk);
     uint64_t app_seq = 0, vid_seq = 0, lay_seq = 0;
     int held = 0;
+    /* Layer Z order: layers are queued in View-tree draw order, but the UI bitmap holds
+     * everything else -- ancestors painted before a layer and dialogs painted after it are
+     * indistinguishable in one bitmap, so no order is fully correct without Java splitting
+     * the UI frame. Above the UI (default) layers are always visible but can paint over a
+     * dialog; TL_LAYERS_BELOW_UI=1 flips it (dialogs win, layers under opaque ancestors
+     * disappear). Default keeps current behaviour; the real fix is a Java-side split. */
+    bool layers_below_ui = getenv("TL_LAYERS_BELOW_UI") != NULL;
+    /* Last presented video geometry, for the atomic-present hold below. */
+    bool pres_vid_on = false, have_pres = false;
+    int pres_vx = 0, pres_vy = 0, pres_vw = 0, pres_vh = 0;
+    int vid_hold = 0, lay_hold = 0, idle_ticks = 0;
     void (*clearColor)(float, float, float, float) = gl_fn("glClearColor");
     void (*clear)(uint32_t) = gl_fn("glClear");
     tl_log_line("javaapp: render thread ready (ES %d available), %dx%d", es3 ? 3 : 2, A.cfg.width, A.cfg.height);
@@ -1363,12 +1708,18 @@ static void *gl_main(void *arg)
         /* the views' new frame waits for the app's own next one, when it has a window (tl_javaapp_app_pixels), but not for long */
         bool sync = atomic_load(&g_frame_sync);
         bool hold = sync && !app && app_frame_on() && app_frame_seq() == app_seq && held < 6;
-        bool fresh = !hold && tl_ui_frame_take(&px, &fw, &fh, &any);
+        int dirty[4] = { 0, 0, 0, 0 }; bool has_dirty = false;
+        bool fresh = !hold && tl_ui_frame_take(&px, &fw, &fh, &any, dirty, &has_dirty);
         held = hold ? held + 1 : 0;
+        int64_t ui_ns = 0;
         if (fresh) {
             makeCurrent(dpy, surf, surf, ui);
-            if (any) ov_upload(&ov, px, fw, fh);
+            int64_t t0 = now_ns();
+            if (any && has_dirty) ov_upload_dirty(&ov, px, fw, fh, dirty[0], dirty[1], dirty[2], dirty[3]);
+            else if (any) ov_upload(&ov, px, fw, fh);
+            video_hole_apply();     /* hole + this UI frame take effect in one composite */
             else ov.tw = ov.th = 0;
+            ui_ns = now_ns() - t0;
             tl_ui_frame_done();
         }
         if (app) {
@@ -1400,21 +1751,62 @@ static void *gl_main(void *arg)
         app_seq = q;
         uint64_t vq = video_seq(), lq = layer_seq();
         bool vid_fresh = vq != vid_seq, lay_fresh = lq != lay_seq;
-        vid_seq = vq; lay_seq = lq;
-        if (drew || fresh || app_fresh || vid_fresh || lay_fresh) {
+        /* Atomic present (Andarium's drop-to-keep-cadence, applied to coherence): a swapped
+         * frame must be self-consistent. The video rect is a snapshot from release time and
+         * the transparent hole it shows through is in the UI bitmap, so presenting a video
+         * geometry change (appear / move / resize / hide) against the previous UI frame --
+         * or new layers against the previous UI frame -- shows one incoherent frame: video
+         * peeking past the hole edge, covered by stale opaque UI, or a black hole. That
+         * alternating mismatch is the up/down flicker. So when only the video geometry or
+         * the layers changed and no UI frame came with them, hold the previous complete
+         * frame for up to two ticks waiting for the UI frame to pair with; on timeout
+         * present anyway (never stall, never read back). Steady-state video (same rect)
+         * presents immediately, and the GLSurfaceView / app-frame / web paths never hold. */
+        bool vid_on; int vx, vy, vw2, vh2;
+        video_state(&vid_on, &vx, &vy, &vw2, &vh2);
+        bool vid_geo = vid_fresh && (!have_pres || vid_on != pres_vid_on
+                       || (vid_on && (vx != pres_vx || vy != pres_vy || vw2 != pres_vw || vh2 != pres_vh)));
+        bool want = drew || fresh || app_fresh || vid_fresh || lay_fresh;
+        bool hold_present = want && !app && !drew && !fresh && !app_fresh
+            && ((vid_geo && vid_hold < 2) || (lay_fresh && lay_hold < 2));
+        if (hold_present) {
+            if (vid_geo) vid_hold++;
+            if (lay_fresh) lay_hold++;
+            PF.holds++;
+            /* vid_seq/lay_seq stay stale, so the change is still fresh next tick */
+        } else if (want) {
+            if ((vid_geo && vid_hold >= 2 && !fresh) || (lay_fresh && lay_hold >= 2 && !fresh)) PF.hold_timeouts++;
+            vid_seq = vq; lay_seq = lq;
+            vid_hold = lay_hold = 0;
+            int64_t comp_t0 = now_ns();
+            unsigned long long vid_up0 = atomic_load(&g_video_upload_ns);
             makeCurrent(dpy, surf, surf, ui);
             if (!app) { clearColor(0, 0, 0, tl_web_any_visible() && !app_frame_on() ? 0 : 1); clear(0x4000); }     /* web views show through from under the screen */
             if (!app) app_frame_draw(&appov, &appup, A.cfg.width, A.cfg.height);
             if (!app) video_draw(&vgl, A.cfg.width, A.cfg.height);   /* under the window's views, like a SurfaceView */
+            int64_t lay_t0 = now_ns();
+            if (!app && layers_below_ui) layers_draw(&ov, A.cfg.width, A.cfg.height, atomic_load(&A.frames));
             if (tl_ui_has_frame()) ov_draw(&ov, A.cfg.width, A.cfg.height);
-            if (!app) layers_draw(&ov, A.cfg.width, A.cfg.height, atomic_load(&A.frames));
+            if (!app && !layers_below_ui) layers_draw(&ov, A.cfg.width, A.cfg.height, atomic_load(&A.frames));
+            int64_t lay_ns = now_ns() - lay_t0;
+            int64_t swap_t0 = now_ns();
             swapBuffers(dpy, surf);
+            int64_t swap_ns = now_ns() - swap_t0;
             atomic_fetch_add(&A.frames, 1);
+            if (!app) { pres_vid_on = vid_on; pres_vx = vx; pres_vy = vy; pres_vw = vw2; pres_vh = vh2; have_pres = true; }
+            pf_frame(ui_ns, (int64_t)(atomic_load(&g_video_upload_ns) - vid_up0), lay_ns, swap_ns, now_ns() - comp_t0);
         }
         if (app_fresh) app_frame_shown(q);
-        next += tl_vsync_ns();
+        /* Pacing: drop missed ticks instead of bursting to catch up (a slow frame must not
+         * drag the cadence or queue extra swaps inside one vsync). Idle: with nothing fresh
+         * for a while, wake less often -- capped near 60 Hz checks so a tap's first frame
+         * is never delayed more than ~16 ms. pace_div is the thermal governor's step. */
+        idle_ticks = want ? 0 : idle_ticks + 1;
+        int64_t period = tl_vsync_ns() * PF.pace_div;
+        if (idle_ticks > 60 && period < 16666666ll) period = period * 2 < 16666666ll ? period * 2 : 16666666ll;
+        next += period;
         int64_t late = now_ns() - next;
-        if (late > 100000000ll) next = now_ns();
+        if (late > period) { PF.dropped_ticks += (unsigned long)(late / period); next = now_ns() + period; }
         else if (late < 0 && !sync) { struct timespec ts = { 0, (long)(-late) }; nanosleep(&ts, NULL); }
         else if (late < 0) {
             app_frame_wait(app_seq, (long)(-late));

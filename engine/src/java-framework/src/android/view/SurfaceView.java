@@ -51,14 +51,60 @@ public class SurfaceView extends View {
     public SurfaceHolder getHolder() { return mHolder; }
     private volatile boolean mGL;
     private volatile boolean mVideo;
+    /* The video/GL hole is part of the UI frame: the compositor draws the video layer under the UI bitmap, so the
+       hole punched in the bitmap and the layer under it must change in the same presented frame, or the picture
+       alternates between covered and revealed. ViewRoot therefore snapshots every registered hole view at the start
+       of a frame (huskBeginFrame), forces a full redraw when the set of holes or their rectangles changed, and
+       latches the rectangle to native with that frame's present (Gfx.videoHole). Turning video off defers the
+       native hide until after the covering UI frame has been presented (huskConsumePendingHide), for the same reason. */
+    private static final ArrayList<SurfaceView> sHoleViews = new ArrayList<>();
+    private boolean mFrameHole, mFrameHoleValid, mPendingHideVideo, mPendingHideGL;
+    private void huskRegisterHole() { synchronized (sHoleViews) { if (!sHoleViews.contains(this)) sHoleViews.add(this); } }
+    private void huskUnregisterHole() { synchronized (sHoleViews) { sHoleViews.remove(this); } }
+    /** Every surface view that may punch a hole in the UI bitmap, for ViewRoot's frame snapshot. */
+    public static ArrayList<SurfaceView> huskHoleViews() { synchronized (sHoleViews) { return new ArrayList<>(sHoleViews); } }
+    /** This frame's hole state, decided once by ViewRoot before drawing; onDraw reads only this. */
+    public boolean huskBeginFrame() { mFrameHole = (mVideo || mGL) && isShown(); mFrameHoleValid = true; return mFrameHole; }
+    public void huskEndFrame() { mFrameHoleValid = false; }
+    /** The hole in screen pixels; false when the view has no size yet. */
+    public boolean huskHoleRect(Rect out) {
+        if (getWidth() <= 0 || getHeight() <= 0) return false;
+        int[] loc = new int[2];
+        getLocationOnScreen(loc);
+        out.set(loc[0], loc[1], loc[0] + getWidth(), loc[1] + getHeight());
+        return true;
+    }
+    /** After the covering frame was presented: now the native layer may go away. */
+    public void huskConsumePendingHide() {
+        if (mPendingHideVideo) { mPendingHideVideo = false; husk.MediaCodecNative.hideVideo(); }
+        if (mPendingHideGL) { mPendingHideGL = false; husk.EGLNative.hide(); }
+        if (!mVideo && !mGL) huskUnregisterHole();
+    }
+    public boolean huskPendingHide() { return mPendingHideVideo || mPendingHideGL; }
     /** MediaCodec presents decoded frames on the GPU compositor under the window: clear our area. */
-    public void huskSetVideo(boolean v) { if (mVideo != v) { mVideo = v; postInvalidate(); } }
+    public void huskSetVideo(boolean v) {
+        if (mVideo == v) return;
+        mVideo = v;
+        if (v) { mPendingHideVideo = false; huskRegisterHole(); }
+        else mPendingHideVideo = true;
+        /* a hole appearing or disappearing is structural: never a dirty-region frame */
+        if (mRoot != null) mRoot.invalidateFullFromAnyThread();
+        else postInvalidate();
+    }
     public boolean huskIsVideo() { return mVideo; }
+    public boolean huskIsGL() { return mGL; }
     /** The size an EGL window surface on this view gets: the fixed size, else the view's. */
     public int[] huskSurfaceSize() { int w = mSurfaceW > 0 ? mSurfaceW : getWidth(), h = mSurfaceH > 0 ? mSurfaceH : getHeight(); return new int[] { w > 0 ? w : husk.Native.screenWidth(), h > 0 ? h : husk.Native.screenHeight() }; }
     /** EGL draws on this view: it keeps its area clear for the frame under the window. */
-    public void huskSetGL(boolean gl) { mGL = gl; postInvalidate(); }
-    public void setZOrderOnTop(boolean onTop) { mZOnTop = onTop; }
+    public void huskSetGL(boolean gl) {
+        if (mGL == gl) return;
+        mGL = gl;
+        if (gl) { mPendingHideGL = false; huskRegisterHole(); }
+        else mPendingHideGL = true;
+        if (mRoot != null) mRoot.invalidateFullFromAnyThread();
+        else postInvalidate();
+    }
+    public void setZOrderOnTop(boolean onTop) { if (mZOnTop != onTop) { mZOnTop = onTop; invalidate(); } }
     public void setZOrderMediaOverlay(boolean o) {}
     public void setSecure(boolean s) {}
     public SurfaceControl getSurfaceControl() { return new SurfaceControl(); }
@@ -96,8 +142,17 @@ public class SurfaceView extends View {
     private void destroy() {
         if (!mCreated) return;
         for (SurfaceHolder.Callback c : callbacks()) c.surfaceDestroyed(mHolder);
-        if (mGL) { mGL = false; husk.EGLNative.hide(); }
-        if (mVideo) { mVideo = false; husk.MediaCodecNative.hideVideo(); }
+        /* Do not hide the native layer yet: the last presented UI frame still has the hole in it, so hiding now
+           would show whatever is under the window for a frame or two. ViewRoot presents a covering full frame
+           first, then consumes the pending hide. If no frame ever comes (session end), huskResetSession in
+           ViewRoot consumes it there. */
+        if (mGL) { mGL = false; mPendingHideGL = true; }
+        if (mVideo) { mVideo = false; mPendingHideVideo = true; }
+        if (mPendingHideVideo || mPendingHideGL) {
+            huskRegisterHole();
+            if (mRoot != null) mRoot.invalidateFullFromAnyThread();
+            else huskConsumePendingHide();
+        }
         synchronized (mLock) { mCreated = false; mHasFrame = false; mLock.notifyAll(); }
     }
     /** Software drawing: a canvas on the back buffer (kept from the last frame, as Android's is). */
@@ -138,21 +193,30 @@ public class SurfaceView extends View {
             mLocked = false;
             mLock.notifyAll();
         }
-        postInvalidate();
+        /* A software frame changes only this view's rectangle. Report it as a dirty region (expanded, since the
+           view may have moved since; a move is structural and forces a full frame anyway) instead of forcing the
+           unknown-extent path postInvalidate takes off the main thread. */
+        Rect r = new Rect();
+        if (mRoot != null && huskHoleRect(r)) { r.inset(-2, -2); mRoot.invalidateRectFromAnyThread(r); }
+        else postInvalidate();
     }
     @Override public void draw(Canvas c) {
         super.draw(c);
     }
     @Override protected void onDraw(Canvas c) {
+        /* During ViewRoot's frame, the hole state is the snapshot taken before drawing began: a decode thread
+           flipping mVideo mid-frame must not punch (or fail to punch) the hole in a frame whose video layer
+           state was already decided. Outside a frame, the live flags decide, as before. */
+        boolean hole = mFrameHoleValid ? mFrameHole : (mVideo || mGL);
         synchronized (mLock) {
-            if (mHasFrame && mFront != null && !mGL && !mVideo) {
+            if (mHasFrame && mFront != null && !hole) {
                 if (mFront.getWidth() == getWidth() && mFront.getHeight() == getHeight()) c.drawBitmap(mFront, 0, 0, mBlit);
                 else c.drawBitmap(mFront, null, new Rect(0, 0, getWidth(), getHeight()), mBlit);
                 return;
             }
         }
         // a GL surface (or none drawn yet): let what is under the window show through
-        if (mVideo || !mZOnTop || this instanceof android.opengl.GLSurfaceView) c.drawRect(0, 0, getWidth(), getHeight(), mClear);
+        if (hole || !mZOnTop || this instanceof android.opengl.GLSurfaceView) c.drawRect(0, 0, getWidth(), getHeight(), mClear);
     }
     @Override public boolean gatherTransparentRegion(Region r) { return true; }
     // ---- generated by tools/compat/fillmembers.py: the platform's members this class does not write (signatures only)
