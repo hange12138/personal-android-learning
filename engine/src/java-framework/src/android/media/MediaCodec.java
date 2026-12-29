@@ -48,6 +48,11 @@ public final class MediaCodec {
     public static final java.lang.String PARAMETER_KEY_VIDEO_BITRATE = "video-bitrate";
     public static final int VIDEO_SCALING_MODE_SCALE_TO_FIT = 1;
     public static final int VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING = 2;
+    /* Decoded video frames are full-size BGRA pixel buffers (8.3 MB at 1080x1924). Input buffers must not be
+       recycled faster than outputs are released, or a player with a preloaded segment (ExoPlayer async mode)
+       decodes the whole segment ahead and the outstanding frames exhaust memory (jetsam in ~1 s of playback).
+       Real codecs apply this backpressure through their finite output pool; MAX_OUTSTANDING is ours. */
+    private static final int MAX_OUTSTANDING = 8;
     private static final int INPUTS = 8, ST_UNINITIALIZED = 0, ST_CONFIGURED = 1, ST_RUNNING = 2, ST_RELEASED = 3;
     private static final class Out { int index = -1; long pts; int flags, size; long frame; ByteBuffer data; }
     private final String mName, mMime;
@@ -59,6 +64,8 @@ public final class MediaCodec {
     private MediaFormat mInputFormat, mOutputFormat;
     private ByteBuffer[] mInputs;
     private final ArrayDeque<Integer> mFreeInputs = new ArrayDeque<>();
+    private final ArrayDeque<Integer> mHeldInputs = new ArrayDeque<>();  /* inputs held back by output backpressure */
+    private int mOutstanding;                                            /* outputs emitted, not yet released */
     private final ArrayDeque<Out> mQueue = new ArrayDeque<>();
     private Out[] mSlots = new Out[16];
     private boolean mFormatPending, mStartPending;
@@ -174,9 +181,13 @@ public final class MediaCodec {
         byte[] data = new byte[Math.max(0, size)];
         if (size > 0) { ByteBuffer d = mInputs[index].duplicate(); d.clear(); d.position(offset); d.get(data, 0, size); }
         decode(data, size, ptsUs, flags);
-        int gen;
-        synchronized (mLock) { mFreeInputs.add(index); mLock.notifyAll(); gen = mGeneration; }
-        if (mCallback != null) postInput(gen, index);
+        int gen; boolean recycle;
+        synchronized (mLock) {
+            recycle = !mVideo || mOutstanding < MAX_OUTSTANDING || (flags & BUFFER_FLAG_END_OF_STREAM) != 0;
+            if (recycle) { mFreeInputs.add(index); mLock.notifyAll(); } else mHeldInputs.add(index);
+            gen = mGeneration;
+        }
+        if (recycle && mCallback != null) postInput(gen, index);
     }
     public void queueSecureInputBuffer(int index, int offset, CryptoInfo info, long ptsUs, int flags) {
         if (info != null && info.mode != CRYPTO_MODE_UNENCRYPTED) throw new CryptoException(CryptoException.ERROR_UNSUPPORTED_OPERATION, "Husk cannot decrypt protected media");
@@ -222,7 +233,7 @@ public final class MediaCodec {
         synchronized (mLock) {
             int i = 0; while (i < mSlots.length && mSlots[i] != null) i++;
             if (i == mSlots.length) mSlots = java.util.Arrays.copyOf(mSlots, mSlots.length * 2);
-            o.index = i; mSlots[i] = o;
+            o.index = i; mSlots[i] = o; mOutstanding++;
             if (formatChanged && mCallback == null) mFormatPending = true;
             if (mCallback == null) { mQueue.add(o); mLock.notifyAll(); return; }
             gen = mGeneration; fmt = mOutputFormat;
@@ -274,8 +285,9 @@ public final class MediaCodec {
         synchronized (mLock) {
             if (mState != ST_RUNNING) throw new IllegalStateException("releaseOutputBuffer when not executing");
             if (index < 0 || index >= mSlots.length || mSlots[index] == null) throw new IllegalStateException("output buffer " + index + " is not dequeued");
-            o = mSlots[index]; mSlots[index] = null;
+            o = mSlots[index]; mSlots[index] = null; mOutstanding--;
         }
+        drainHeldInputs();
         if (o.frame == 0) return;
         if (TRACE && !render) mSkipped++;
         long t0 = TRACE ? System.nanoTime() : 0;
@@ -312,11 +324,24 @@ public final class MediaCodec {
             if (h != null) h.post(() -> l.onFrameRendered(this, pts, now)); else l.onFrameRendered(this, pts, now);
         }
     }
+    /* Outputs were released: hand held-back input buffers back, up to the outstanding cap. */
+    private void drainHeldInputs() {
+        java.util.ArrayList<Integer> give = new java.util.ArrayList<>();
+        int gen;
+        synchronized (mLock) {
+            while (!mHeldInputs.isEmpty() && mOutstanding + give.size() < MAX_OUTSTANDING) {
+                Integer i = mHeldInputs.poll(); mFreeInputs.add(i); give.add(i);
+            }
+            if (!give.isEmpty()) mLock.notifyAll();
+            gen = mGeneration;
+        }
+        if (mCallback != null) for (Integer i : give) postInput(gen, i);
+    }
     private void dropOutputs() {
         java.util.ArrayList<Out> drop = new java.util.ArrayList<>();
         synchronized (mLock) {
             for (int i = 0; i < mSlots.length; i++) if (mSlots[i] != null) { drop.add(mSlots[i]); mSlots[i] = null; }
-            mQueue.clear();
+            mQueue.clear(); mOutstanding = 0; mHeldInputs.clear();
         }
         for (Out o : drop) if (o.frame != 0) husk.MediaCodecNative.freeFrame(o.frame);
     }
