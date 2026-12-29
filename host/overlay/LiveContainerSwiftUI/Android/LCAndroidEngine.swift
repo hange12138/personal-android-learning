@@ -150,7 +150,12 @@ enum LCAndroidEngine {
     static func touch(phase: Int32, id: Int32, x: Float, y: Float) {
         sym("husk_unity_touch", as: TouchFn.self)?(phase, id, x, y)
     }
-    static func setPaused(_ paused: Bool) { sym("husk_unity_set_paused", as: PausedFn.self)?(paused) }
+    static func setPaused(_ paused: Bool) {
+        // Only a live session takes pause/resume: queueing them while idle replays a
+        // stale host-pause into the next launch (activity paused, black screen).
+        guard state == 1 || state == 2 else { return }
+        sym("husk_unity_set_paused", as: PausedFn.self)?(paused)
+    }
 
     /// End the engine session so another (or the same) app can launch in
     /// this process. The render thread's EGL surface is bound to the metal
@@ -160,9 +165,19 @@ enum LCAndroidEngine {
     /// session to idle. It joins threads, so it runs off the main thread.
     static func unload() async {
         guard state != 0 else { return }
-        await Task.detached(priority: .userInitiated) {
-            sym("husk_native_unload", as: VoidFn.self)?()
-        }.value
+        // Bounded wait: if the app thread is stuck in guest native code the join
+        // inside husk_native_unload can hang; don't trap the user on this screen.
+        // The next launch retries unload before starting (state != idle check).
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask(priority: .userInitiated) {
+                await Task.detached(priority: .userInitiated) {
+                    sym("husk_native_unload", as: VoidFn.self)?()
+                }.value
+            }
+            group.addTask { try? await Task.sleep(nanoseconds: 10_000_000_000) }
+            await group.next()
+            group.cancelAll()
+        }
     }
     static func back() { sym("husk_java_back", as: VoidFn.self)?() }
     static func insertText(_ s: String) { s.withCString { sym("husk_java_insert_text", as: TextFn.self)?($0) } }

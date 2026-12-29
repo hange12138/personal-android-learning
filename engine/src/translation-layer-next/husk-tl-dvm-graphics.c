@@ -1520,6 +1520,17 @@ void tl_ui_frame_done(void)
     pthread_mutex_unlock(&S.lock);
 }
 bool tl_ui_has_frame(void) { return atomic_load(&S.any); }
+/* Session end: the borrowed frame points into the old app's bitmaps; forget it so the
+   next session's render thread does not upload stale pixels or wait on inflight. */
+void tl_ui_frame_reset(void)
+{
+    pthread_mutex_lock(&S.lock);
+    S.px = NULL; S.w = S.h = 0; S.inflight = false;
+    pthread_cond_broadcast(&S.consumed);
+    pthread_mutex_unlock(&S.lock);
+    atomic_store(&S.any, false);
+    atomic_store(&S.fresh, false);
+}
 
 static const struct { const char *name, *sig; dvm_native_fn fn; } k_gfx[] = {
     { "bmNew", "(II)J", G_bmNew },
