@@ -1,5 +1,7 @@
 // LCAndroidStore.swift — imported APKs under Documents/AndroidApps/<package>/
 import Foundation
+import UIKit
+import Compression
 
 struct LCAndroidApp: Identifiable {
     let packageName: String
@@ -17,6 +19,10 @@ struct LCAndroidApp: Identifiable {
     }
     var allApks: [String] { [baseApk] + splits }
     var dataDir: String { dir.appendingPathComponent("data", isDirectory: true).path }
+    /// Launcher icon extracted from the APK at import time (icon.png).
+    var iconImage: UIImage? {
+        UIImage(contentsOfFile: dir.appendingPathComponent("icon.png").path)
+    }
 }
 
 @MainActor
@@ -113,6 +119,10 @@ final class LCAndroidStore: ObservableObject {
                 if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
                 try fm.copyItem(atPath: path, toPath: dest.path)
             }
+            // Launcher icon (best-effort; cell falls back to a letter tile).
+            if let icon = LCAndroidApkIcon.extract(fromApk: baseDest.path) {
+                try? icon.write(to: dir.appendingPathComponent("icon.png"))
+            }
             // Metadata from the engine scanner.
             let apks = [baseDest.path] + (0..<splitIndex).map {
                 dir.appendingPathComponent("split-\($0 + 1).apk").path
@@ -137,5 +147,64 @@ final class LCAndroidStore: ObservableObject {
     func delete(_ app: LCAndroidApp) {
         try? FileManager.default.removeItem(at: app.dir)
         reload()
+    }
+}
+
+// MARK: - Launcher icon extraction (minimal ZIP reader; APKs are ZIPs)
+
+/// Picks the largest launcher bitmap in the APK. Adaptive-icon XML and
+/// vector drawables are skipped — those apps get the letter-tile fallback
+/// until ApkMetadata (Husk's resources.arsc walk) is ported.
+enum LCAndroidApkIcon {
+    static func extract(fromApk path: String) -> Data? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
+              data.count > 22 else { return nil }
+        func u16(_ o: Int) -> Int { Int(data[o]) | Int(data[o + 1]) << 8 }
+        func u32(_ o: Int) -> Int { u16(o) | u16(o + 2) << 16 }
+        // End of central directory: scan back over the optional comment.
+        var eocd = -1
+        for o in stride(from: data.count - 22, through: max(0, data.count - 22 - 65536), by: -1)
+        where u32(o) == 0x06054b50 { eocd = o; break }
+        guard eocd >= 0 else { return nil }
+        var best: (score: Int, size: Int, offset: Int, method: Int, compressed: Int, raw: Int)?
+        var o = u32(eocd + 16) // central directory offset
+        for _ in 0..<u16(eocd + 10) {
+            guard o + 46 <= data.count, u32(o) == 0x02014b50 else { break }
+            let method = u16(o + 10), compressed = u32(o + 20), raw = u32(o + 24)
+            let nameLen = u16(o + 28), extraLen = u16(o + 30), commentLen = u16(o + 32)
+            let local = u32(o + 42)
+            let name = String(bytes: data[(o + 46)..<(o + 46 + nameLen)], encoding: .utf8) ?? ""
+            o += 46 + nameLen + extraLen + commentLen
+            let lower = name.lowercased()
+            guard lower.hasSuffix(".png") || lower.hasSuffix(".webp"),
+                  lower.contains("launcher") || lower.contains("icon"),
+                  raw > 0, raw < 4_000_000 else { continue }
+            var score = raw
+            if lower.contains("mipmap") { score += 10_000_000 }
+            if lower.contains("xxxhdpi") { score += 3_000_000 }
+            else if lower.contains("xxhdpi") { score += 2_000_000 }
+            else if lower.contains("xhdpi") { score += 1_000_000 }
+            if lower.contains("round") { score += 500_000 }
+            if best == nil || score > best!.score {
+                best = (score, raw, local, method, compressed, raw)
+            }
+        }
+        guard let best, best.offset + 30 <= data.count,
+              u32(best.offset) == 0x04034b50 else { return nil }
+        let start = best.offset + 30 + u16(best.offset + 26) + u16(best.offset + 28)
+        guard start + best.compressed <= data.count else { return nil }
+        let payload = data[start..<(start + best.compressed)]
+        switch best.method {
+        case 0: return Data(payload)
+        case 8: // raw DEFLATE
+            var out = [UInt8](repeating: 0, count: best.raw)
+            let written = payload.withUnsafeBytes { src in
+                compression_decode_buffer(&out, best.raw,
+                                          src.bindMemory(to: UInt8.self).baseAddress!,
+                                          best.compressed, nil, COMPRESSION_ZLIB)
+            }
+            return written == best.raw ? Data(out) : nil
+        default: return nil
+        }
     }
 }
