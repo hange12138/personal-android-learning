@@ -1,0 +1,58 @@
+name: AndroidEngine
+options:
+  bundleIdPrefix: com.hange12138
+  deploymentTarget:
+    iOS: "15.5"
+settings:
+  base:
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: YES
+    ENABLE_BITCODE: NO
+    SWIFT_VERSION: "5.0"
+    SWIFT_OPTIMIZATION_LEVEL: "-O"
+targets:
+  AndroidEngine:
+    type: framework
+    platform: iOS
+    sources:
+      - path: ../upstream/Husk/src/translation-layer
+      - path: ../upstream/Husk/src/translation-layer-next
+        excludes:
+          - "husk-console-host.c"
+          - "husk-tl-unity-app.h"
+      - path: shim
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.hange12138.AndroidEngine
+        DEFINES_MODULE: YES
+        SKIP_INSTALL: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@loader_path/Frameworks"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lz"
+          - "-lresolv"
+          - "-lsqlite3"
+          - "-framework"
+          - "AudioToolbox"
+          - "-framework"
+          - "CoreText"
+          - "-framework"
+          - "CoreGraphics"
+          - "-framework"
+          - "ImageIO"
+          - "-framework"
+          - "WebKit"
+          - "-framework"
+          - "VideoToolbox"
+          - "-framework"
+          - "CoreMedia"
+          - "-framework"
+          - "CoreVideo"
+          - "-framework"
+          - "Accelerate"
+          - "-framework"
+          - "Security"
