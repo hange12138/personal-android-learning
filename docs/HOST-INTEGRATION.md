@@ -1,18 +1,18 @@
 # 宿主整合方案（最小可用版）
 
-结论：**AndroidEngine.framework 内嵌进改造版 LiveContainer IPA 的 `Frameworks/`，宿主新增一个「安卓」tab，在 LC 主进程内 dlopen 引擎、导入 APK 并全屏启动；免 JIT 复用 LC 已导入的签名证书。** 不做运行时模块导入、不走 LiveProcess——那两条是第二期。
+结论：**AndroidEngine.framework 内嵌进改造版 LiveContainer IPA 的 `Frameworks/`，安卓应用融入 LC 的 App 列表页（+ 菜单「通过 APK 安装」、网格图标带安卓机器人角标），在 LC 主进程内 dlopen 引擎并全屏启动；免 JIT 复用 LC 已导入的签名证书。** 不做运行时模块导入、不走 LiveProcess——那两条是第二期。
 
 ## 为什么这样选
 
 - **内嵌 vs 运行时导入**：内嵌后 AltStore 自签会把嵌套 framework 和 ANGLE dylib 一起用用户证书重签，library validation 天然通过，JITLess 从主可执行文件取证书链、bundle ID 与签名一致的假设也成立。运行时导入则要 LC 用导入的 p12 给模块签名（没导入证书就装不了）、从可写目录 dlopen，多一整套模块管理。代价只是 IPA 大约 +57 MB、引擎更新要重发 IPA——免费 ID 本来 7 天续签一次，不亏。模块保持独立 framework 形态，以后拆成可导入模块不用改引擎。
 - **主进程 vs LiveProcess**：引擎单进程只能跑一个应用、启动后不可复位（`husk_unity_state`/`husk_native_loaded_apk`，官方壳也是「关掉 Husk 才能换应用」）。LiveProcess 的 `customPayloadDylib` 入口虽存在，但要自己 bootstrap UIKit 并接 AppScene 的 scene presenter，是整块新工作。MVP 在主进程全屏呈现，退出安卓应用时走 LC 现成的「重开自身 + SIGKILL」重启（`LCSharedUtils.launchToGuestApp` 同款），状态干净、崩溃也只是 LC 重启。第二期再迁 LiveProcess 换崩溃隔离和多开。
-- **零 pbxproj 改动**：LC 工程是文件系统同步组（`PBXFileSystemSynchronizedRootGroup`），把新源码丢进 `LiveContainerSwiftUI/Android/` 即自动入 target；tab 用官方 AddOn 同款机制——constructor 里调 `LCUITweakHelper.registerTabBarItem`（`AddOns/LCSourceManagerAddOn` 就是这么注册「源」tab 的）。引擎用 dlopen+dlsym 懒加载，不链接、不进 bridging header，上游零 patch（Info.plist 已声明 All Files 文档类型）。
+- **零 pbxproj 改动 + 一个上游 patch**：LC 工程是文件系统同步组（`PBXFileSystemSynchronizedRootGroup`），把新源码丢进 `LiveContainerSwiftUI/Android/` 即自动入 target；引擎用 dlopen+dlsym 懒加载，不链接、不进 bridging header。UI 按用户要求融入 App 列表页而非单独 tab（原 tab 已移除，免 JIT 开关/证书状态并入 + 菜单「安卓设置」），这需要改上游两个文件，收敛为 `host/patches/0001-android-apps-in-app-list.patch`（+48/−9 行，CI 时 `git apply`，已对钉住 commit 验证可干净应用）：`LCAppListView.swift` 的 + 菜单加「通过 APK 安装」「安卓设置」、`refresh()` 混入安卓应用并计入总数/搜索；`LCAppGridView.swift` 网格第一节尾部追加安卓 cell（图标右上角自绘机器人角标）、点按启动、长按菜单（打开/删除）。安卓应用不进 `LCAppModel` 模型、不参与拖拽排序和隐藏区，排在 iOS 应用之后。
 
 ## 审计要点
 
 ### LiveContainer 侧
 
-- 应用列表：启动时扫 `Documents/Applications/*.app` 建 `LCAppModel`（`LiveContainerSwiftUIApp.swift`）；导入 IPA 是解压 Payload→校验→移动→`patchExecAndSignIfNeed`（`LCAppListOperations.installIpaFile`）。安卓应用不进这套模型，独立目录独立列表，避免污染 iOS 应用的签名/容器逻辑。
+- 应用列表：启动时扫 `Documents/Applications/*.app` 建 `LCAppModel`（`LiveContainerSwiftUIApp.swift`）；导入 IPA 是解压 Payload→校验→移动→`patchExecAndSignIfNeed`（`LCAppListOperations.installIpaFile`）。安卓应用不进这套模型（独立目录、独立 store），只在网格数据源层拼到 iOS 应用之后，避免污染 iOS 应用的签名/容器逻辑。
 - 启动：classic 模式写 `selected` 后重启自身、bootstrap 里 dlopen 客体应用；multitask 模式经 `AppSceneViewController` 用 NSExtension 拉起 LiveProcess 并呈现其 scene。MVP 借前者的重启手法，不碰后者。
 - AddOns：内置 AddOn 是独立 dylib target，constructor 注册 tab/URL handler；外部 AddOn 是 `Tweaks/UIAddOns/` 下的 .dylib/.framework。我们的 tab 注册与内置 AddOn 同路，但代码直接编进 SwiftUI target，省一个 target。
 - 权限：`LiveContainer/Info.plist` 已有相机/麦克风/定位/蓝牙/相册用途说明，宿主侧不用补。entitlements 免费 ID 开不了的（扩展虚拟寻址、内存上限）维持现状，兼容模式。
@@ -38,6 +38,7 @@
 Documents/AndroidApps/<packageName>/
   base.apk (+ split-*.apk)     导入时拷贝，保留原文件
   meta.json                    scan 报告缓存（label/engine/orientation）
+  icon.png                     导入时从 APK 提取的启动图标（最佳努力，失败用字母图标）
   data/                        传给 husk_java_launch 的 data_dir
 Documents/AndroidShared/       /sdcard 共享存储
 Library/Application Support/JITless/   AOT 转换 dylib 缓存（同官方）
@@ -51,10 +52,11 @@ Library/Application Support/JITless/   AOT 转换 dylib 缓存（同官方）
 
 | 文件 | 作用 |
 |---|---|
-| `host/overlay/LiveContainerSwiftUI/Android/LCAndroidMain.m` | constructor 注册「安卓」tab |
+| `host/patches/0001-android-apps-in-app-list.patch` | 上游 App 列表页接入：+ 菜单 APK 入口、网格安卓 cell/角标/点按/长按 |
 | `host/overlay/LiveContainerSwiftUI/Android/LCAndroidEngine.swift` | dlopen/dlsym 封装、路径、JITLess prepare、启动/触控/生命周期 |
-| `host/overlay/LiveContainerSwiftUI/Android/LCAndroidStore.swift` | APK 导入/列表/元信息/删除 |
-| `host/overlay/LiveContainerSwiftUI/Android/LCAndroidViews.swift` | 列表页 + 全屏运行页（Metal 层、WebView 宿主、键盘、返回手势） |
+| `host/overlay/LiveContainerSwiftUI/Android/LCAndroidAppList.swift` | 安卓网格 cell + 机器人角标、APK 选择器、启动/长按菜单/安卓设置 |
+| `host/overlay/LiveContainerSwiftUI/Android/LCAndroidStore.swift` | APK 导入/列表/元信息/图标提取/删除 |
+| `host/overlay/LiveContainerSwiftUI/Android/LCAndroidViews.swift` | 全屏运行页（Metal 层、WebView 宿主、键盘、返回手势） |
 | `scripts/build-host.sh` | 克隆 LC→apply patch→copy overlay→archive→嵌入 framework→打包 IPA |
 | `.github/workflows/build.yml` | 改为双 job：engine(macos-26) → host(xcode-27) |
 
