@@ -72,7 +72,7 @@ enum LCAndroidPlugin {
         }
         progress("正在重签引擎插件…")
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            _ = LCUtils.signAppBundle(withURL: frameworkURL) { success, error in
+            _ = LCUtils.signAppBundle(with: frameworkURL) { success, error in
                 if success { c.resume() }
                 else { c.resume(throwing: error ?? pluginError("插件重签失败")) }
             }
