@@ -105,14 +105,15 @@ final class LCAndroidIconCell: UICollectionViewCell {
         fallback.frame = icon.bounds
         name.font = .systemFont(ofSize: bounds.width < 68 ? 11 : 13)
         name.frame = CGRect(x: 1, y: icon.frame.maxY + 5, width: bounds.width - 2, height: 18)
-        let badgeSize = min(21, max(15, round(side * 0.33)))
-        badge.frame = CGRect(x: icon.frame.maxX - badgeSize + 4, y: icon.frame.minY - 4,
+        // Inside the icon's top-right corner, clear of the rounded corner.
+        let badgeSize = min(18, max(13, round(side * 0.28)))
+        badge.frame = CGRect(x: icon.frame.maxX - badgeSize - 3, y: icon.frame.minY + 3,
                              width: badgeSize, height: badgeSize)
     }
 
     func configure(_ app: LCAndroidApp) {
-        name.text = app.label
-        accessibilityLabel = app.label
+        name.text = app.displayLabel
+        accessibilityLabel = app.displayLabel
         accessibilityValue = "Android"
         if let image = app.iconImage {
             icon.image = image
@@ -121,7 +122,7 @@ final class LCAndroidIconCell: UICollectionViewCell {
         } else {
             icon.image = nil
             icon.backgroundColor = UIColor(red: 0.24, green: 0.72, blue: 0.35, alpha: 1)
-            fallback.text = String(app.label.prefix(1)).uppercased()
+            fallback.text = String(app.displayLabel.prefix(1)).uppercased()
         }
         setNeedsLayout()
     }
@@ -284,7 +285,7 @@ extension LCAppListViewController {
     }
 
     func menuAndroid(for app: LCAndroidApp) -> UIMenu {
-        UIMenu(title: "\(app.label)\n\(app.packageName)", children: [
+        var children: [UIMenuElement] = [
             UIAction(title: "打开", image: UIImage(systemName: "play.fill")) { [weak self] _ in
                 self?.launchAndroid(app)
             },
@@ -292,7 +293,7 @@ extension LCAppListViewController {
                      attributes: .destructive) { [weak self] _ in
                 guard let self else { return }
                 let alert = UIAlertController(
-                    title: "删除「\(app.label)」？",
+                    title: "删除「\(app.displayLabel)」？",
                     message: "应用和它的数据都会被删除。",
                     preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: "删除", style: .destructive) { _ in
@@ -302,7 +303,20 @@ extension LCAppListViewController {
                 alert.addAction(UIAlertAction(title: "取消", style: .cancel))
                 self.present(alert, animated: true)
             },
-        ])
+        ]
+        if LCAndroidLog.hasCrashLog(app) {
+            children.insert(UIAction(title: "查看崩溃日志",
+                                     image: UIImage(systemName: "doc.text.magnifyingglass")) { [weak self] _ in
+                guard let self else { return }
+                let host = UIHostingController(rootView: LCAndroidLogView(
+                    title: "\(app.displayLabel) 崩溃日志",
+                    text: LCAndroidLog.crashText(app)) { [weak self] in
+                    self?.dismiss(animated: true)
+                })
+                self.present(host, animated: true)
+            }, at: 1)
+        }
+        return UIMenu(title: "\(app.displayLabel)\n\(app.packageName)", children: children)
     }
 
     func showAndroidError(_ message: String) {
@@ -364,6 +378,36 @@ struct LCAndroidLaunchView: View {
             } catch {
                 preparing = nil
                 self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+
+/// Read-only log viewer with copy/share, for crash.log from the menu.
+struct LCAndroidLogView: View {
+    let title: String
+    let text: String
+    var onClose: () -> Void
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                Text(text)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding(12)
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { onClose() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("复制") { UIPasteboard.general.string = text }
+                }
             }
         }
     }
