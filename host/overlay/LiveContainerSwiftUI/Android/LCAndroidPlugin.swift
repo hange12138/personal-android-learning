@@ -1,29 +1,72 @@
-// LCAndroidPlugin.swift — the Android engine as an importable plugin module.
+// LCAndroidPlugin.swift — the Android engine as a LiveContainer UIAddOn.
 // The host IPA does NOT embed AndroidEngine.framework; the user imports
 // AndroidEngine.framework.zip (or the .framework folder) from the "+" menu's
-// Android settings, it is unpacked to Documents/AndroidEngine/, re-signed
-// with LiveContainer's imported certificate, then dlopen'ed by
-// LCAndroidEngine. Updating the engine = import a newer zip, no IPA rebuild.
+// Android settings, it is unpacked to Documents/Tweaks/UIAddOns/ (LC's
+// external add-on folder), re-signed with LiveContainer's imported
+// certificate, and from then on LC itself loads it at startup via
+// TweakLoader: it appears in Settings → Add-ons with a toggle (disable =
+// rename to .disabled). The framework's constructor registers its settings
+// page; the host overlay only keeps the Apps-grid integration and dlopens
+// the same file for the husk_* symbols. Updating the engine = import a
+// newer zip, no IPA rebuild.
 import Foundation
 import Compression
 
 enum LCAndroidPlugin {
-    /// Documents/AndroidEngine/ — plugin root (visible in Files app).
+    /// Documents/Tweaks/UIAddOns/ — LC's external add-on folder
+    /// (LCAddOn.folderName; scanned by Settings → Add-ons, loaded by
+    /// TweakLoader into the host process at startup).
     static var root: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return docs.appendingPathComponent("AndroidEngine", isDirectory: true)
+        return docs.appendingPathComponent("Tweaks/UIAddOns", isDirectory: true)
     }
     static var frameworkURL: URL {
         root.appendingPathComponent("AndroidEngine.framework", isDirectory: true)
     }
-    static var isInstalled: Bool {
-        FileManager.default.fileExists(atPath: frameworkURL.appendingPathComponent("AndroidEngine").path)
-            && FileManager.default.fileExists(atPath: frameworkURL.appendingPathComponent("Info.plist").path)
+    /// LC's add-on toggle renames the bundle to .disabled; TweakLoader
+    /// skips it on next launch.
+    static var disabledFrameworkURL: URL {
+        root.appendingPathComponent("AndroidEngine.framework.disabled", isDirectory: true)
+    }
+    /// Pre-UIAddOn location (Build ≤7); migrated on first use.
+    private static var legacyFrameworkURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("AndroidEngine/AndroidEngine.framework", isDirectory: true)
+    }
+
+    private static func isFramework(at url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.appendingPathComponent("AndroidEngine").path)
+            && FileManager.default.fileExists(atPath: url.appendingPathComponent("Info.plist").path)
+    }
+    /// Installed and enabled (toggle on in Settings → Add-ons).
+    static var isEnabled: Bool { isFramework(at: frameworkURL) }
+    /// Installed but toggled off (.disabled rename).
+    static var isDisabled: Bool { !isEnabled && isFramework(at: disabledFrameworkURL) }
+    static var isInstalled: Bool { isEnabled || isDisabled }
+
+    /// One-time move from Documents/AndroidEngine/ to Tweaks/UIAddOns/ so
+    /// existing installs become proper add-ons without re-importing.
+    /// Call from UI entry points before reading plugin state.
+    static func migrateLegacyIfNeeded() {
+        let fm = FileManager.default
+        guard !isInstalled, isFramework(at: legacyFrameworkURL) else { return }
+        do {
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            try fm.moveItem(at: legacyFrameworkURL, to: frameworkURL)
+            try? fm.removeItem(at: legacyFrameworkURL.deletingLastPathComponent())
+        } catch {
+            // Leave the legacy copy in place; import flow still works and
+            // ensureReady will report the plugin as not imported.
+        }
     }
 
     /// Version from the plugin's Info.plist ("1.0 (1)"), nil if not installed.
+    private static var installedFrameworkURL: URL {
+        isEnabled ? frameworkURL : disabledFrameworkURL
+    }
+
     static var version: String? {
-        guard let plist = NSDictionary(contentsOf: frameworkURL.appendingPathComponent("Info.plist"))
+        guard let plist = NSDictionary(contentsOf: installedFrameworkURL.appendingPathComponent("Info.plist"))
         else { return nil }
         let short = plist["CFBundleShortVersionString"] as? String
         let build = plist["CFBundleVersion"] as? String
@@ -36,7 +79,7 @@ enum LCAndroidPlugin {
     }
 
     static var bundleIdentifier: String? {
-        (NSDictionary(contentsOf: frameworkURL.appendingPathComponent("Info.plist"))?["CFBundleIdentifier"])
+        (NSDictionary(contentsOf: installedFrameworkURL.appendingPathComponent("Info.plist"))?["CFBundleIdentifier"])
             as? String
     }
 
@@ -55,7 +98,7 @@ enum LCAndroidPlugin {
         return "\(p12.count)-\(Bundle.main.bundleIdentifier ?? "")"
     }
     static var needsSigning: Bool {
-        guard isInstalled else { return false }
+        guard isEnabled else { return false }
         guard let current = currentTag else { return false } // no cert: cannot sign
         return signedTag != current
     }
@@ -82,7 +125,11 @@ enum LCAndroidPlugin {
 
     /// Call before dlopen: installs must exist and signature must be fresh.
     static func ensureReady(progress: @escaping @Sendable (String) -> Void) async throws {
-        guard isInstalled else {
+        migrateLegacyIfNeeded()
+        if isDisabled {
+            throw pluginError("引擎插件未启用：到「设置 → 插件管理」打开 AndroidEngine 的开关，并重启 LiveContainer。")
+        }
+        guard isEnabled else {
             throw pluginError("未导入引擎插件：点右上角 + → 安卓设置 → 导入引擎插件，选择 AndroidEngine.framework.zip。")
         }
         if needsSigning { try await sign(progress: progress) }
@@ -133,27 +180,41 @@ enum LCAndroidPlugin {
         try validate(stagedFramework)
 
         progress("正在安装引擎插件…")
+        migrateLegacyIfNeeded()
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        // Preserve the add-on toggle state across updates: a disabled
+        // plugin stays disabled until the user flips it back on.
+        let wasDisabled = isDisabled
         let backup = root.appendingPathComponent(".previous.framework", isDirectory: true)
         try? fm.removeItem(at: backup)
-        if fm.fileExists(atPath: frameworkURL.path) {
-            try fm.moveItem(at: frameworkURL, to: backup)
+        let existing = wasDisabled ? disabledFrameworkURL : frameworkURL
+        if fm.fileExists(atPath: existing.path) {
+            try fm.moveItem(at: existing, to: backup)
         }
         do {
             try fm.moveItem(at: stagedFramework, to: frameworkURL)
         } catch {
             if fm.fileExists(atPath: backup.path) {
-                try? fm.moveItem(at: backup, to: frameworkURL) // roll back
+                try? fm.moveItem(at: backup, to: existing) // roll back
             }
             throw error
         }
         try? fm.removeItem(at: backup)
         signedTag = nil
+        // Recursive sign covers the nested ANGLE dylib; LC's own
+        // signTweaks only signs a framework's main binary, so importing
+        // through here (not dropping the folder in Files) matters.
         try await sign(progress: progress)
+        if wasDisabled {
+            try fm.moveItem(at: frameworkURL, to: disabledFrameworkURL)
+        }
     }
 
     static func delete() throws {
-        try FileManager.default.removeItem(at: frameworkURL)
+        let fm = FileManager.default
+        for url in [frameworkURL, disabledFrameworkURL] where fm.fileExists(atPath: url.path) {
+            try fm.removeItem(at: url)
+        }
         signedTag = nil
     }
 
