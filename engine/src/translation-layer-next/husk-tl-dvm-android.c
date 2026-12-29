@@ -590,6 +590,7 @@ static void log_pending(const char *where)
 bool tl_ui_frame_take(const uint8_t **px, int *w, int *h, bool *any);
 void tl_ui_frame_done(void);
 bool tl_ui_has_frame(void);
+void tl_ui_frame_reset(void);
 
 typedef struct {
     uint32_t prog, tex, vbo;
@@ -1119,6 +1120,13 @@ static void *gl_main(void *arg)
             if (now_ns() < next) next = now_ns();       /* woken by the app's frame: the next tick counts from it */
         }
     }
+    /* Session end: release the EGL surface bound to the old host layer and both
+       contexts, so the next launch binds its new layer cleanly. */
+    makeCurrent(dpy, NULL, NULL, NULL);
+    unsigned (*destroySurface)(EGLDisplay, EGLSurface) = tl_egl_resolve("eglDestroySurface");
+    if (destroySurface) destroySurface(dpy, surf);
+    if (destroyContext) { if (app) destroyContext(dpy, app); destroyContext(dpy, ui); }
+    tl_log_line("javaapp: render thread ended, EGL surface released");
     return NULL;
 }
 
@@ -1266,7 +1274,8 @@ bool tl_javaapp_start(const tl_javaapp_config *cfg)
     atomic_store(&A.ended, false);
     atomic_store(&A.paused, false);
     atomic_store(&A.frames, 0);
-    A.qn = 0; A.gl_view = NULL; A.gl_renderer = NULL; A.content = NULL; A.gl_started = false;
+    pthread_mutex_lock(&A.q_lock); A.qn = 0; pthread_mutex_unlock(&A.q_lock);
+    A.gl_view = NULL; A.gl_renderer = NULL; A.content = NULL; A.gl_started = false;
     /* stores into a library's executable view (data sharing a page with its code, as Unity's does) go through the writable one */
     { void tl_codewrite_enable(void); tl_codewrite_enable(); }
     A.cfg = *cfg;
@@ -1327,6 +1336,11 @@ void tl_javaapp_stop(void)
     if (A.gl_thread_started) { pthread_join(A.gl_thread, NULL); A.gl_thread_started = false; }
     A.gl_started = false;
     A.gl_view = NULL; A.gl_renderer = NULL; A.content = NULL;
+    pthread_mutex_lock(&E2.lk);
+    E2.on = false; E2.ready = false; E2.tex = 0; E2.seq++;
+    pthread_cond_broadcast(&E2.cv);
+    pthread_mutex_unlock(&E2.lk);
+    tl_ui_frame_reset();
     pthread_mutex_lock(&A.q_lock); A.qn = 0; pthread_mutex_unlock(&A.q_lock);
     jvalue r;
     if (tl_dvm_defines_class("husk/AppRunner")) tl_dvm_call_static("husk/AppRunner", "resetSession", "()V", NULL, &r);
