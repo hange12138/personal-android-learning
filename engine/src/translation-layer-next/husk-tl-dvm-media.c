@@ -55,7 +55,8 @@ typedef struct codec {
     CMVideoFormatDescriptionRef fmt;
     VTDecompressionSessionRef vt;
     frame *sorted; int nsorted;                     /* decoded, by presentation time */
-    frame *ready, **ready_tail;                     /* in display order, for the Java side */
+    frame *ready, **ready_tail; int nready;         /* in display order, for the Java side */
+    long dropped;
     int width, height;
     long decoded, failed;
     /* audio */
@@ -77,7 +78,20 @@ static void blob_set(blob *b, const uint8_t *d, size_t n, bool *changed)
     *changed = true;
 }
 
-static void ready_push(codec *c, frame *f) { f->next = NULL; *c->ready_tail = f; c->ready_tail = &f->next; }
+/* Safety net behind the Java side's output backpressure: never let decoded frames pile up without bound
+   (each is a full-size BGRA buffer). The oldest ready frame goes first; a dropped frame is a glitch,
+   an unbounded queue is a jetsam kill. */
+#define MAX_QUEUED_FRAMES 24
+static void ready_push(codec *c, frame *f)
+{
+    f->next = NULL; *c->ready_tail = f; c->ready_tail = &f->next; c->nready++;
+    while (c->nready + c->nsorted > MAX_QUEUED_FRAMES && c->ready) {
+        frame *old = c->ready; c->ready = old->next; c->nready--;
+        if (!c->ready) c->ready_tail = &c->ready;
+        CVPixelBufferRelease(old->pb); free(old);
+        if (++c->dropped == 1 || c->trace) tl_log_line("media: frame queue full, dropping oldest (backpressure missing upstream)");
+    }
+}
 /* the earliest sorted frame moves to the ready queue */
 static void release_sorted(codec *c, int keep)
 {
@@ -372,7 +386,7 @@ NAT(M_nextFrame)
     codec *c = C;
     pthread_mutex_lock(&c->lock);
     frame *f = c->ready;
-    if (f) { c->ready = f->next; if (!c->ready) c->ready_tail = &c->ready; }
+    if (f) { c->ready = f->next; c->nready--; if (!c->ready) c->ready_tail = &c->ready; }
     pthread_mutex_unlock(&c->lock);
     if (!f) { *ret = J(0); return true; }
     int64_t *info = a[1].l ? (int64_t *)((jobj *)a[1].l)->arr.data : NULL;
@@ -435,7 +449,7 @@ static void drop_outputs(codec *c)
     pthread_mutex_lock(&c->lock);
     for (frame *f = c->sorted, *n; f; f = n) { n = f->next; CVPixelBufferRelease(f->pb); free(f); }
     for (frame *f = c->ready, *n; f; f = n) { n = f->next; CVPixelBufferRelease(f->pb); free(f); }
-    c->sorted = NULL; c->nsorted = 0; c->ready = NULL; c->ready_tail = &c->ready;
+    c->sorted = NULL; c->nsorted = 0; c->ready = NULL; c->nready = 0; c->ready_tail = &c->ready;
     for (pcm *p = c->pcms, *n; p; p = n) { n = p->next; free(p->data); free(p); }
     c->pcms = NULL; c->pcm_tail = &c->pcms;
     pthread_mutex_unlock(&c->lock);
