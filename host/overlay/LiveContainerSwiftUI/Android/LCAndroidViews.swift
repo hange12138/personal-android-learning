@@ -83,13 +83,18 @@ struct LCAndroidScreenView: View {
     }
 
     private func confirmExit() {
-        // Engine cannot reset in-process; exiting the app means restarting LC.
         if !sessionFinished {
             sessionFinished = true
             LCAndroidLog.finishSession(app, clean: true)
         }
-        LCAndroidEngine.setPaused(true)
-        onClose()
+        // Unload the engine session (not just pause): the render surface is
+        // bound to this view's layer, so a later launch into a new view
+        // would draw into the dead layer and stay black until LC restarts.
+        status = "正在退出…"
+        Task {
+            await LCAndroidEngine.unload()
+            onClose()
+        }
     }
 }
 
