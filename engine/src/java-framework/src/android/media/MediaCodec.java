@@ -52,7 +52,7 @@ public final class MediaCodec {
        recycled faster than outputs are released, or a player with a preloaded segment (ExoPlayer async mode)
        decodes the whole segment ahead and the outstanding frames exhaust memory (jetsam in ~1 s of playback).
        Real codecs apply this backpressure through their finite output pool; MAX_OUTSTANDING is ours. */
-    private static final int MAX_OUTSTANDING = 8;
+    private static final int MAX_OUTSTANDING = husk.MediaCodecNative.addressMode() == 1 ? 4 : 8;  /* 省地址档减半 */
     private static final int INPUTS = 8, ST_UNINITIALIZED = 0, ST_CONFIGURED = 1, ST_RUNNING = 2, ST_RELEASED = 3;
     private static final class Out { int index = -1; long pts; int flags, size; long frame; ByteBuffer data; }
     private final String mName, mMime;

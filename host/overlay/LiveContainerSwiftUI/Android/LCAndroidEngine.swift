@@ -138,7 +138,11 @@ enum LCAndroidEngine {
     static var renderScale: CGFloat {
         get {
             let v = UserDefaults.standard.double(forKey: "LCAndroidRenderScale")
-            return v > 0 ? CGFloat(v) : 1.5
+            if v > 0 { return CGFloat(v) }
+            // ALink-style mode split: free signing has no extended addressing /
+            // raised memory limit (省地址/compat), so default to the light 1.5x;
+            // with plenty of headroom default to 2x. Engine logs the real mode.
+            return os_proc_available_memory() > 3_500_000_000 ? 2 : 1.5
         }
         set { UserDefaults.standard.set(Double(newValue), forKey: "LCAndroidRenderScale") }
     }
