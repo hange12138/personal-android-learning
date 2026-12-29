@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include "husk-tl-dvm-internal.h"
 #include "husk-tl-dvm-javaapp.h"
@@ -1443,23 +1444,44 @@ NAT(G_pathLength)
 
 static struct {
     pthread_mutex_t lock;
-    uint8_t *px; int w, h;          /* the latest frame the view system drew */
+    pthread_cond_t consumed;
+    const uint8_t *px; int w, h;    /* the latest frame, borrowed from one of ViewRoot's two screen bitmaps */
     atomic_bool fresh;
     atomic_bool any;
-} S = { .lock = PTHREAD_MUTEX_INITIALIZER };
+    bool inflight;                  /* px is presented but the GL thread has not finished uploading it */
+} S = { .lock = PTHREAD_MUTEX_INITIALIZER, .consumed = PTHREAD_COND_INITIALIZER };
 
-/* husk.Native.present(long bitmap): the window's views, drawn; the GL thread puts them on screen. */
+/* husk.Gfx.present(long bitmap): the window's views, drawn; the GL thread puts them on screen.
+ * Double-buffered with ViewRoot: present borrows the bitmap's pixels instead of copying the whole
+ * frame (was a ~6 MB memcpy at 2x). ViewRoot alternates two bitmaps and calls awaitReusable before
+ * redrawing into one, so a buffer is never written while the GL thread is uploading it. */
 NAT(G_present)
 {
     (void)self; (void)ret;
     gbitmap *b = H(gbitmap, 0);
-    if (!b) { atomic_store(&S.any, false); atomic_store(&S.fresh, true); return true; }
     pthread_mutex_lock(&S.lock);
-    if (S.w != b->w || S.h != b->h) { free(S.px); S.px = malloc(b->stride * (size_t)b->h); S.w = b->w; S.h = b->h; }
-    memcpy(S.px, b->px, b->stride * (size_t)b->h);
+    if (b) { S.px = b->px; S.w = b->w; S.h = b->h; S.inflight = true; }
+    else { S.px = NULL; S.inflight = false; pthread_cond_broadcast(&S.consumed); }
     pthread_mutex_unlock(&S.lock);
-    atomic_store(&S.any, true);
+    atomic_store(&S.any, b != NULL);
     atomic_store(&S.fresh, true);
+    return true;
+}
+
+/* husk.Gfx.awaitReusable(long bitmap): block (briefly) until this bitmap is no longer the frame
+ * being uploaded. The timeout only fires if the GL thread is stalled/paused; proceeding then risks
+ * one torn frame, which beats hanging the UI thread. */
+NAT(G_awaitReusable)
+{
+    (void)self; (void)ret;
+    gbitmap *b = H(gbitmap, 0);
+    if (!b) return true;
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += 250000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+    pthread_mutex_lock(&S.lock);
+    while (S.inflight && S.px == b->px)
+        if (pthread_cond_timedwait(&S.consumed, &S.lock, &ts)) break;
+    pthread_mutex_unlock(&S.lock);
     return true;
 }
 
@@ -1471,7 +1493,12 @@ bool tl_ui_frame_take(const uint8_t **px, int *w, int *h, bool *any)
     *px = S.px; *w = S.w; *h = S.h; *any = atomic_load(&S.any);
     return true;
 }
-void tl_ui_frame_done(void) { pthread_mutex_unlock(&S.lock); }
+void tl_ui_frame_done(void)
+{
+    S.inflight = false;
+    pthread_cond_broadcast(&S.consumed);
+    pthread_mutex_unlock(&S.lock);
+}
 bool tl_ui_has_frame(void) { return atomic_load(&S.any); }
 
 static const struct { const char *name, *sig; dvm_native_fn fn; } k_gfx[] = {
@@ -1528,6 +1555,7 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_gfx[] = {
     { "pathContains", "([FIIFF)Z", G_pathContains },
     { "pathLength", "([FI[F)F", G_pathLength },
     { "present", "(J)V", G_present },
+    { "awaitReusable", "(J)V", G_awaitReusable },
     { NULL, NULL, NULL },
 };
 
