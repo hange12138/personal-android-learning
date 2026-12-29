@@ -1,5 +1,6 @@
 // LCAndroidStore.swift — imported APKs under Documents/AndroidApps/<package>/
 import Foundation
+import Combine
 import UIKit
 import Compression
 
