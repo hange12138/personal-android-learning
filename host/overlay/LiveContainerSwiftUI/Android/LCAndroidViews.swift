@@ -3,6 +3,7 @@
 // own Apps grid; see LCAndroidAppList.swift.
 import SwiftUI
 import UIKit
+import Darwin
 import QuartzCore
 import AVFoundation
 
