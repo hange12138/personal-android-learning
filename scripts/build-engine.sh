@@ -50,7 +50,8 @@ xcodebuild -project engine/AndroidEngine.xcodeproj \
   -configuration Release \
   -derivedDataPath build/engine-dd \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
-  build 2>&1 | tee build/engine-build.log | grep -E "error:|BUILD (SUCCEEDED|FAILED)" || true
+  build 2>&1 | tee build/engine-build.log | grep -E "error:|warning: |undefined|Undefined|ld: |symbol|BUILD (SUCCEEDED|FAILED)" || true
+if ! grep -q "BUILD SUCCEEDED" build/engine-build.log; then echo "== last 200 lines of build log =="; tail -n 200 build/engine-build.log; fi
 grep -q "BUILD SUCCEEDED" build/engine-build.log
 
 echo "== Assemble module bundle =="
