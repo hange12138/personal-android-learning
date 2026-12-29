@@ -59,7 +59,11 @@ struct LCAndroidScreenView: View {
                 let state = LCAndroidEngine.state
                 switch state {
                 case 1: status = "加载中…"
-                case 2: status = "运行中"
+                case 2:
+                    if tick % 2 == 0 {
+                        let fps = LCAndroidEngine.perfFps
+                        status = fps > 0 ? String(format: "运行中 · %.0f fps", fps) : "运行中"
+                    }
                 case 3: status = "启动失败，长按图标看崩溃日志"
                 case 4: status = "应用已退出"
                 default: status = "启动中…"
@@ -69,7 +73,7 @@ struct LCAndroidScreenView: View {
                     LCAndroidLog.finishSession(app, clean: state == 4)
                 }
                 tick += 1
-                if tick % 4 == 0, !sessionFinished {
+                if tick % 8 == 0, !sessionFinished {
                     LCAndroidLog.snapshot(app, state: state)
                 }
                 if showLog { logText = LCAndroidEngine.attemptLog }
@@ -108,11 +112,11 @@ final class LCAndroidUIView: UIView, UIKeyInput {
         super.init(frame: .zero)
         backgroundColor = .black
         isMultipleTouchEnabled = true
-        contentScaleFactor = 2
+        contentScaleFactor = LCAndroidEngine.renderScale
         if let metal = layer as? CAMetalLayer {
             metal.pixelFormat = .bgra8Unorm
             metal.framebufferOnly = true
-            metal.contentsScale = 2
+            metal.contentsScale = LCAndroidEngine.renderScale
             metal.isOpaque = true
         }
         Self.current = self
@@ -267,7 +271,20 @@ final class LCAndroidUIView: UIView, UIKeyInput {
         }
     }
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) { send(touches, phase: 0) }
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) { send(touches, phase: 1) }
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        // Forward every coalesced sample: at 120 Hz touch sampling, sending
+        // only the latest point per event makes scrolling step at the
+        // event rate instead of tracking the finger.
+        for t in touches {
+            let samples = event?.coalescedTouches(for: t) ?? [t]
+            for sample in samples {
+                let p = sample.location(in: self)
+                LCAndroidEngine.touch(phase: 1, id: id(for: t),
+                                      x: Float(p.x * contentScaleFactor),
+                                      y: Float(p.y * contentScaleFactor))
+            }
+        }
+    }
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) { send(touches, phase: 2) }
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         send(touches, phase: 3); pointers.removeAll()
