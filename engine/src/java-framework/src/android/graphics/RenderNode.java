@@ -61,9 +61,42 @@ public final class RenderNode {
     public void setIsTextureView() {}
     public void registerVectorDrawableAnimator(android.view.NativeVectorDrawableAnimator a) {}
 
-    /** Husk: the node drawn on a canvas, as drawRenderNode does it. */
+    private static final boolean GPU_LAYERS = System.getenv("TL_NO_GPU_LAYERS") == null;
+    /** Husk: the node drawn on a canvas, as drawRenderNode does it. On the screen canvas a
+     *  translation/scale-only node goes to the GPU compositor as a cached texture (scrolling
+     *  moves the quad; content re-uploads only when its generation changes). Anything else
+     *  (rotation, clip, effects, offscreen canvas) keeps the CPU bitmap path. */
     void huskDraw(Canvas c) {
         if (!mHasDisplayList || mBitmap == null || mAlpha <= 0f) return;
+        if (GPU_LAYERS && c.huskScreen && mEffect == null && mClipRect == null && !mClipToOutline
+                && mRx == 0 && mRy == 0 && mRz == 0
+                && (mAnimation == null || mAnimation.isIdentity())
+                && (mStatic == null || mStatic.isIdentity())) {
+            Matrix cm = c.getMatrix();
+            float[] v = new float[9];
+            cm.getValues(v);
+            // canvas matrix must be translation + positive scale (no rotation/skew)
+            if (v[1] == 0 && v[3] == 0 && v[0] > 0 && v[4] > 0) {
+                float sx = v[0] * mSx, sy = v[4] * mSy;
+                float px = mPivotSet ? mPx : mBitmap.getWidth() / 2f;
+                float py = mPivotSet ? mPy : mBitmap.getHeight() / 2f;
+                int x = Math.round(v[2] + (mLeft + mTx + px * (1 - mSx)) * v[0]);
+                int y = Math.round(v[5] + (mTop + mTy + py * (1 - mSy)) * v[4]);
+                int dw = Math.round(mBitmap.getWidth() * sx);
+                int dh = Math.round(mBitmap.getHeight() * sy);
+                int alpha = Math.round(mAlpha * (mLayerPaint != null ? mLayerPaint.getAlpha() : 255));
+                // parent clip (e.g. a scrolling viewport) must fully contain the layer,
+                // otherwise the GPU quad would paint outside it: keep those on CPU.
+                Rect clip = new Rect();
+                boolean clipped = c.getClipBounds(clip);
+                int cl = Math.round(v[2] + clip.left * v[0]), ct = Math.round(v[5] + clip.top * v[4]);
+                int cr = Math.round(v[2] + clip.right * v[0]), cb = Math.round(v[5] + clip.bottom * v[4]);
+                if (dw > 0 && dh > 0 && (!clipped || (x >= cl && y >= ct && x + dw <= cr && y + dh <= cb))) {
+                    husk.Gfx.layerQueue(mId, mBitmap.huskNative(), mBitmap.getGenerationId(), x, y, dw, dh, alpha);
+                    return;
+                }
+            }
+        }
         int save = c.save();
         c.translate(mLeft, mTop);
         if (!hasIdentityMatrix()) { Matrix m = new Matrix(); getMatrix(m); c.concat(m); }

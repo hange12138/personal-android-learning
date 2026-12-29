@@ -17,6 +17,9 @@ public class Canvas {
     public Canvas() {}
     public Canvas(Bitmap b) { setBitmap(b); }
     public long huskNative() { return mNative; }
+    /** Husk: this canvas is ViewRoot's screen bitmap; RenderNodes may go to the GPU compositor. */
+    public boolean huskScreen;
+    public Bitmap huskBitmap() { return mBitmap; }
 
     public void setBitmap(Bitmap b) {
         if (mNative != 0) { husk.Gfx.cvFree(mNative); mNative = 0; }

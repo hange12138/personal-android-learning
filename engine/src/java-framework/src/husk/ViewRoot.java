@@ -341,6 +341,8 @@ public final class ViewRoot implements ViewParent {
         }
         Bitmap sScreen = sScreens[sScreenIndex];
         Canvas sCanvas = sCanvases[sScreenIndex];
+        sCanvas.huskScreen = true;
+        Gfx.layerBegin();
         Gfx.awaitReusable(sScreen.huskNative());
         sScreen.eraseColor(0);
         int gen = sScreen.getGenerationId();
@@ -367,6 +369,7 @@ public final class ViewRoot implements ViewParent {
         }
         // a window drawn counts even when its drawing left the generation alone (the screen must lose a closed dialog)
         boolean any = drew || sScreen.getGenerationId() != gen;
+        Gfx.layerCommit();
         if (any || sPresentedAny) Gfx.present(any ? sScreen.huskNative() : 0);
         sPresentedAny = any;
     }
