@@ -35,7 +35,7 @@ final class LCAndroidRobotBadge: UIView {
         ctx.setLineWidth(max(1, s * 0.07))
         ctx.setLineCap(.round)
         // Antennae
-        for dir in [-1.0, 1.0] {
+        for dir in [CGFloat(-1), CGFloat(1)] {
             ctx.move(to: CGPoint(x: cx + dir * s * 0.16, y: cy - s * 0.22))
             ctx.addLine(to: CGPoint(x: cx + dir * s * 0.30, y: cy - s * 0.38))
             ctx.strokePath()
@@ -53,7 +53,7 @@ final class LCAndroidRobotBadge: UIView {
         // Eyes (punched out in badge green)
         ctx.setFillColor(backgroundColor!.cgColor)
         let eye = s * 0.055
-        for dir in [-1.0, 1.0] {
+        for dir in [CGFloat(-1), CGFloat(1)] {
             ctx.fillEllipse(in: CGRect(x: cx + dir * s * 0.16 - eye, y: cy - s * 0.06 - eye,
                                        width: eye * 2, height: eye * 2))
         }
