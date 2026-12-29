@@ -10,6 +10,7 @@ jobs:
   build-husk-engine:
     name: Build AndroidEngine.framework
     runs-on: xcode-27
+    timeout-minutes: 60
     steps:
       - name: Checkout this repo
         uses: actions/checkout@v6
