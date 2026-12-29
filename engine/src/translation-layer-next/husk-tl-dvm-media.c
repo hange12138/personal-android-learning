@@ -469,6 +469,22 @@ NAT(M_renderFrame)
     *ret = Z(ok);
     return true;
 }
+bool tl_video_present(void *pb, int x, int y, int w, int h);
+void tl_video_hide(void);
+/* presentFrame(frame, x, y, w, h): hand the 420v frame to the GPU compositor (Y/UV textures +
+ * shader) at the SurfaceView's rect. On success the compositor owns the frame; Java must not
+ * freeFrame it. False: not 420v, use renderFrame. */
+NAT(M_presentFrame)
+{
+    (void)self;
+    frame *f = (frame *)(uintptr_t)a[0].j;
+    if (!f) { *ret = Z(false); return true; }
+    if (!tl_video_present(f->pb, a[1].i, a[2].i, a[3].i, a[4].i)) { *ret = Z(false); return true; }
+    free(f);            /* pixel buffer ownership moved to the compositor */
+    *ret = Z(true);
+    return true;
+}
+NAT(M_hideVideo) { (void)self; (void)a; (void)ret; tl_video_hide(); return true; }
 NAT(M_freeFrame) { (void)self; (void)ret; frame *f = (frame *)(uintptr_t)a[0].j; if (f) { CVPixelBufferRelease(f->pb); free(f); } return true; }
 static void drop_outputs(codec *c)
 {
@@ -495,6 +511,7 @@ NAT(M_destroy)
     codec *c = C;
     if (!c) return true;
     session_drop(c);
+    tl_video_hide();
     drop_outputs(c);
     if (c->fmt) CFRelease(c->fmt);
     if (c->conv) AudioConverterDispose(c->conv);
@@ -516,6 +533,8 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_media[] = {
     { "nextPcm", "(J[J)[B", M_nextPcm },
     { "renderFrame", "(JLandroid/graphics/Bitmap;)Z", M_renderFrame },
     { "freeFrame", "(J)V", M_freeFrame },
+    { "presentFrame", "(JIIII)Z", M_presentFrame },
+    { "hideVideo", "()V", M_hideVideo },
     { "flush", "(J)V", M_flush },
     { "destroy", "(J)V", M_destroy },
     { "size", "(J)I", M_size },
