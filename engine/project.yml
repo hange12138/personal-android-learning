@@ -15,8 +15,8 @@ targets:
     type: framework
     platform: iOS
     sources:
-      - path: ../upstream/Husk/src/translation-layer
-      - path: ../upstream/Husk/src/translation-layer-next
+      - path: src/translation-layer
+      - path: src/translation-layer-next
         excludes:
           - "husk-console-host.c"
           - "husk-tl-unity-app.h"
