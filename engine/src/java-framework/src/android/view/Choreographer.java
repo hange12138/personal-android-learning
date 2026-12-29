@@ -38,6 +38,13 @@ public final class Choreographer {
         return c;
     }
     public static Choreographer getMainThreadInstance() { if (sMain == null) sMain = new Choreographer(Looper.getMainLooper()); return sMain; }
+    /** Session end: drop queued callbacks and the stuck scheduled flag (a post into the
+        quitting queue failed, leaving mScheduled true forever). */
+    public static void huskReset() {
+        Choreographer c = sMain;
+        if (c != null) synchronized (c) { for (ArrayList<Object[]> q : c.mQueues) q.clear(); c.mScheduled = false; }
+        sMain = null;
+    }
     public static long getFrameDelay() { return FRAME_NS / 1_000_000L; }
     public static void setFrameDelay(long d) {}
     public long getFrameTime() { return mLastFrameTimeNanos / 1_000_000L; }

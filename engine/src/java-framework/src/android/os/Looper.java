@@ -4,7 +4,7 @@ public final class Looper {
     private static final ThreadLocal<Looper> sThreadLocal = new ThreadLocal<>();
     private static Looper sMain;
     final MessageQueue mQueue = new MessageQueue();
-    final Thread mThread = Thread.currentThread();
+    Thread mThread = Thread.currentThread();
     private static InputSink sInput;
 
     /** Where touches and keys go: set by the driver's activity. */
@@ -18,7 +18,14 @@ public final class Looper {
     }
 
     public static void prepare() { if (sThreadLocal.get() == null) { sThreadLocal.set(new Looper()); husk.Native.nativeLooperPrepare(); } }
-    public static void prepareMainLooper() { prepare(); sMain = myLooper(); }
+    public static void prepareMainLooper() {
+        // Second launch in this process: reuse the same main Looper. Boot-framework
+        // singletons (Choreographer.sMain, ViewRoot.sMain, Handler.sMain) hold Handlers
+        // bound to it; a fresh Looper left them posting into the old, quitting queue,
+        // so no traversal ever ran and the relaunched app stayed black.
+        if (sMain != null) { sMain.mThread = Thread.currentThread(); sMain.mQueue.huskReset(); sThreadLocal.set(sMain); return; }
+        prepare(); sMain = myLooper();
+    }
     public static Looper getMainLooper() { return sMain; }
     public static Looper myLooper() { return sThreadLocal.get(); }
     public static MessageQueue myQueue() { return myLooper().mQueue; }

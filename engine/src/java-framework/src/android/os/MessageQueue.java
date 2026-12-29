@@ -34,6 +34,9 @@ public final class MessageQueue {
     synchronized boolean hasCallback(Handler h, Runnable r) { for (Message p = head; p != null; p = p.next) if (p.target == h && p.callback == r && r != null) return true; return false; }
     synchronized boolean hasAny(Handler h) { for (Message p = head; p != null; p = p.next) if (p.target == h) return true; return false; }
     synchronized void quit() { quitting = true; notifyAll(); }
+    /** A new app session reuses the main looper (Handlers/Choreographer from the boot
+        framework still point at it): drop the old session's messages and un-quit. */
+    synchronized void huskReset() { quitting = false; head = null; notifyAll(); }
 
     private boolean mNativeLooper;
     Message next(boolean main) {

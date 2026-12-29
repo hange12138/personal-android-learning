@@ -66,6 +66,17 @@ public final class ViewRoot implements ViewParent {
        window has the whole screen too -- inset, its views (and touches) sat off the picture by the notch and the home indicator */
     private static boolean sGLScreen;
     public static void huskGLReset() { sGLScreen = false; }
+    /** Session end: old windows, handler and frame flags must not leak into the next app. */
+    public static void huskResetSession() {
+        for (ViewRoot r : sRoots) r.mRemoved = true;
+        sRoots.clear();
+        sMain = null;
+        sScheduled = false;
+        sPresentedAny = false;
+        sTouchTarget = null;
+        sGLScreen = false;
+        sImeBottom = 0;
+    }
     public static void huskGLTakesScreen() {
         if (sGLScreen) return;
         sGLScreen = true;

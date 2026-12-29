@@ -34,7 +34,8 @@ public final class AppRunner {
     public static void resetSession() {
         sStack.clear();
         synchronized (AppRunner.class) { sPendingLaunches = 0; sRestartRequested = false; }
-        ViewRoot.huskGLReset();
+        ViewRoot.huskResetSession();
+        android.view.Choreographer.huskReset();
         sApp = null;
         sHandler = null;
         down = 0;
