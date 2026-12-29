@@ -252,19 +252,38 @@ static CTFontRef sized(gface *g, float size)
     /* CJK fallback: Roboto has no Han glyphs and the variable-font weight axis does not reach the
      * system fallback, so Chinese text always came out in a thin regular weight. Give CoreText an
      * explicit cascade to PingFang SC at the matching weight. */
-    const char *pf = g->weight >= 600 ? "PingFangSC-Semibold" : g->weight >= 500 ? "PingFangSC-Medium"
-                   : g->weight <= 200 ? "PingFangSC-Thin" : g->weight <= 300 ? "PingFangSC-Light" : "PingFangSC-Regular";
-    CFStringRef pfname = CFStringCreateWithCString(NULL, pf, kCFStringEncodingUTF8);
-    const void *dk[] = { kCTFontNameAttribute }; const void *dv[] = { pfname };
-    CFDictionaryRef dattrs = CFDictionaryCreate(NULL, dk, dv, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CTFontDescriptorRef pfdesc = CTFontDescriptorCreateWithAttributes(dattrs);
+    /* Prefer our bundled Noto Sans CJK SC subset (Android's own CJK face, OFL) when present
+     * in /system/fonts; PingFang SC by weight is the fallback. */
+    CTFontDescriptorRef pfdesc = NULL;
+    {
+        char buf[1100];
+        const char *path = tl_path_resolve(g->weight >= 600 ? "/system/fonts/NotoSansCJK-Bold.otf"
+                                                             : "/system/fonts/NotoSansCJK-Regular.otf", buf, sizeof(buf));
+        struct stat st;
+        if (path && path[0] == '/' && strncmp(path, "/system/", 8) && stat(path, &st) == 0) {
+            CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+            CFArrayRef ds = url ? CTFontManagerCreateFontDescriptorsFromURL(url) : NULL;
+            if (ds && CFArrayGetCount(ds) > 0) pfdesc = (CTFontDescriptorRef)CFRetain(CFArrayGetValueAtIndex(ds, 0));
+            if (ds) CFRelease(ds);
+            if (url) CFRelease(url);
+        }
+    }
+    if (!pfdesc) {
+        const char *pf = g->weight >= 600 ? "PingFangSC-Semibold" : g->weight >= 500 ? "PingFangSC-Medium"
+                       : g->weight <= 200 ? "PingFangSC-Thin" : g->weight <= 300 ? "PingFangSC-Light" : "PingFangSC-Regular";
+        CFStringRef pfname = CFStringCreateWithCString(NULL, pf, kCFStringEncodingUTF8);
+        const void *dk[] = { kCTFontNameAttribute }; const void *dv[] = { pfname };
+        CFDictionaryRef dattrs = CFDictionaryCreate(NULL, dk, dv, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        pfdesc = CTFontDescriptorCreateWithAttributes(dattrs);
+        CFRelease(dattrs); CFRelease(pfname);
+    }
     const void *casc[] = { pfdesc };
     CFArrayRef cascade = CFArrayCreate(NULL, casc, 1, &kCFTypeArrayCallBacks);
     const void *ak[] = { kCTFontCascadeListAttribute }; const void *av[] = { cascade };
     CFDictionaryRef attrs = CFDictionaryCreate(NULL, ak, av, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes(attrs);
     CTFontRef f = CTFontCreateCopyWithAttributes(g->base, q / 8.0, NULL, desc);
-    CFRelease(desc); CFRelease(attrs); CFRelease(cascade); CFRelease(pfdesc); CFRelease(dattrs); CFRelease(pfname);
+    CFRelease(desc); CFRelease(attrs); CFRelease(cascade); CFRelease(pfdesc);
     if (cache[h].f) CFRelease(cache[h].f);
     cache[h].g = g; cache[h].q = q; cache[h].f = f;
     CFRetain(f);
@@ -1532,6 +1551,20 @@ void tl_ui_frame_reset(void)
     atomic_store(&S.fresh, false);
 }
 
+void tl_layer_begin(void);
+void tl_layer_queue(int64_t id, const uint8_t *px, int w, int h, int gen, int x, int y, int dw, int dh, int alpha);
+void tl_layer_commit(void);
+NAT(G_layerBegin) { (void)self; (void)a; (void)ret; tl_layer_begin(); return true; }
+NAT(G_layerCommit) { (void)self; (void)a; (void)ret; tl_layer_commit(); return true; }
+/* layerQueue(id, bitmap, generation, x, y, dw, dh, alpha): a RenderNode layer for the GPU
+ * compositor; pixels are copied natively only when the generation changed. */
+NAT(G_layerQueue)
+{
+    (void)self; (void)ret;
+    gbitmap *b = H(gbitmap, 1);
+    if (b) tl_layer_queue(a[0].j, b->px, b->w, b->h, a[2].i, a[3].i, a[4].i, a[5].i, a[6].i, a[7].i);
+    return true;
+}
 static const struct { const char *name, *sig; dvm_native_fn fn; } k_gfx[] = {
     { "bmNew", "(II)J", G_bmNew },
     { "bmFree", "(J)V", G_bmFree },
@@ -1587,6 +1620,9 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_gfx[] = {
     { "pathLength", "([FI[F)F", G_pathLength },
     { "present", "(J)V", G_present },
     { "awaitReusable", "(J)V", G_awaitReusable },
+    { "layerBegin", "()V", G_layerBegin },
+    { "layerQueue", "(JJIIIIII)V", G_layerQueue },
+    { "layerCommit", "()V", G_layerCommit },
     { NULL, NULL, NULL },
 };
 

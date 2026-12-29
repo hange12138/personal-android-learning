@@ -67,4 +67,8 @@ public final class Gfx {
     public static native void present(long bm);
     /** Wait until a previously presented bitmap is no longer being uploaded by the render thread. */
     public static native void awaitReusable(long bm);
+    /** GPU compositor layers (RenderNode): begin a frame's layer list, queue layers, commit. */
+    public static native void layerBegin();
+    public static native void layerQueue(long id, long bm, int generation, int x, int y, int dw, int dh, int alpha);
+    public static native void layerCommit();
 }
