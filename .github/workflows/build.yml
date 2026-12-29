@@ -17,7 +17,7 @@ jobs:
   build-engine:
     if: inputs.target != 'host'
     name: Build AndroidEngine.framework
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 60
     steps:
       - name: Checkout this repo
@@ -55,7 +55,7 @@ jobs:
   build-host:
     if: inputs.target != 'engine'
     name: Build LiveContainer host (unsigned IPA, no engine embedded)
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 60
     steps:
       - name: Checkout this repo
