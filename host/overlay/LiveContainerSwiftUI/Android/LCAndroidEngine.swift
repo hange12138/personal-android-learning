@@ -131,9 +131,10 @@ enum LCAndroidEngine {
         var perf = Perf(); withUnsafeMutablePointer(to: &perf) { fn(UnsafeMutableRawPointer($0)) }; return perf.fps
     }
 
-    /// Render scale (pixels per point). 1.5 = 流畅 (44% fewer pixels than 2x:
-    /// the Java UI is software-rendered and uploaded full-frame each frame,
-    /// so pixel count is the frame-rate lever), 2 = 清晰 (Husk's default).
+    /// Render scale (pixels per point). 1.5 = 流畅 (default), 2 = 清晰, 3 = 原生
+    /// (matches a 3x panel 1:1, sharpest text, ~4x the pixels of 1.5x).
+    /// Pixel counts at 430x932pt: 1.5x 0.90M, 2x 1.60M (+78%), 3x 3.61M.
+    /// The Java UI is software-rendered, so pixel count is the frame-rate lever.
     static var renderScale: CGFloat {
         get {
             let v = UserDefaults.standard.double(forKey: "LCAndroidRenderScale")
