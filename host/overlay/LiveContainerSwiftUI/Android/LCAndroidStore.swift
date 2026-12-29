@@ -33,11 +33,11 @@ final class LCAndroidStore: ObservableObject {
     @Published var busy: String?
     @Published var lastError: String?
 
-    static var root: URL {
+    nonisolated static var root: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return docs.appendingPathComponent("AndroidApps", isDirectory: true)
     }
-    static var sharedStorage: URL {
+    nonisolated static var sharedStorage: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return docs.appendingPathComponent("AndroidShared", isDirectory: true)
     }
