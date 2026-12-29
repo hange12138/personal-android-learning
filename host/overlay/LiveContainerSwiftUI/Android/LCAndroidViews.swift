@@ -15,6 +15,7 @@ struct LCAndroidScreenView: View {
     @State private var status = "启动中…"
     @State private var showLog = false
     @State private var logText = ""
+    @State private var sessionFinished = false
 
     var body: some View {
         ZStack {
@@ -49,13 +50,27 @@ struct LCAndroidScreenView: View {
             }
         }
         .task {
+            // Persist the attempt log as we go: a hard crash takes the whole
+            // process (and the in-memory log) with it, so the last snapshot
+            // on disk is what survives for the crash-log menu entry.
+            LCAndroidLog.beginSession(app)
+            var tick = 0
             while !Task.isCancelled {
-                switch LCAndroidEngine.state {
+                let state = LCAndroidEngine.state
+                switch state {
                 case 1: status = "加载中…"
                 case 2: status = "运行中"
-                case 3: status = "启动失败，看日志"
+                case 3: status = "启动失败，长按图标看崩溃日志"
                 case 4: status = "应用已退出"
                 default: status = "启动中…"
+                }
+                if (state == 3 || state == 4), !sessionFinished {
+                    sessionFinished = true
+                    LCAndroidLog.finishSession(app, clean: state == 4)
+                }
+                tick += 1
+                if tick % 4 == 0, !sessionFinished {
+                    LCAndroidLog.snapshot(app, state: state)
                 }
                 if showLog { logText = LCAndroidEngine.attemptLog }
                 try? await Task.sleep(nanoseconds: 500_000_000)
@@ -65,6 +80,10 @@ struct LCAndroidScreenView: View {
 
     private func confirmExit() {
         // Engine cannot reset in-process; exiting the app means restarting LC.
+        if !sessionFinished {
+            sessionFinished = true
+            LCAndroidLog.finishSession(app, clean: true)
+        }
         LCAndroidEngine.setPaused(true)
         onClose()
     }
