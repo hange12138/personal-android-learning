@@ -10,8 +10,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Copy engine source into repo
         run: |
-          git clone --depth 1 https://github.com/Leviidev/Husk.git /tmp/husk
-          cd /tmp/husk && git checkout 44cbf400f872975151dec45c94b69e5d22d73e4e 2>/dev/null || git fetch --depth 1 origin 44cbf400f872975151dec45c94b69e5d22d73e4e && git checkout FETCH_HEAD
+          git clone https://github.com/Leviidev/Husk.git /tmp/husk
+          git -C /tmp/husk checkout 44cbf400f872975151dec45c94b69e5d22d73e4e
           cd "$GITHUB_WORKSPACE"
           rm -rf engine/src
           mkdir -p engine/src
