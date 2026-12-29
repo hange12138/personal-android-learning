@@ -57,6 +57,7 @@ grep -q "BUILD SUCCEEDED" build/engine-build.log
 echo "== Assemble module bundle =="
 FW_SRC=build/engine-dd/Build/Products/Release-iphoneos/AndroidEngine.framework
 test -f "$FW_SRC/AndroidEngine"
+test -f "$FW_SRC/Info.plist"
 rm -rf dist && mkdir -p dist/AndroidEngine.framework/Frameworks
 cp -R "$FW_SRC/" dist/AndroidEngine.framework/
 cp build/module/libANGLE-shared.dylib dist/AndroidEngine.framework/Frameworks/
