@@ -144,10 +144,20 @@ static int b_ALooper_pollAll(int timeout_ms, int *out_fd, int *out_events, void 
 /* ----------------------------------------------------------- choreographer */
 /*
  * AChoreographer: frame callbacks at the display's vsync, delivered on the thread that asked, through its looper. Flutter's engine
- * times its frames with it (API 29+). One clock thread ticks at 60 Hz and pokes every choreographer that has callbacks waiting; the
+ * times its frames with it (API 29+). One clock thread ticks at the display refresh rate and pokes every choreographer that has callbacks waiting; the
  * owner thread's looper runs them with that tick's time, as Android's does.
  */
-#define VSYNC_NS 16666667ll
+
+/* Display refresh rate: the host passes the screen's maximumFramesPerSecond as TL_REFRESH_HZ
+ * (120 on ProMotion); default 60 keeps upstream behaviour when unset. */
+static int tl_refresh_hz(void)
+{
+    static int hz;
+    if (!hz) { const char *e = getenv("TL_REFRESH_HZ"); hz = e ? atoi(e) : 60; if (hz < 30) hz = 30; if (hz > 240) hz = 240; }
+    return hz;
+}
+static int64_t tl_vsync_ns(void) { return 1000000000ll / tl_refresh_hz(); }
+#define VSYNC_NS (tl_vsync_ns())
 typedef struct chcb { int kind; void *fn, *data; int64_t not_before; struct chcb *next; } chcb;    /* kind 0: frame, 1: frame64, 2: vsync */
 typedef struct tl_choreo { tl_looper *looper; int pipe[2]; pthread_mutex_t mu; chcb *pending; void *rate_fn, *rate_data; struct tl_choreo *next; } tl_choreo;
 static __thread tl_choreo *t_choreo;
@@ -271,7 +281,7 @@ static void b_AChoreographer_postFrameCallbackDelayed(tl_choreo *c, void *fn, vo
 static void b_AChoreographer_postFrameCallback64(tl_choreo *c, void *fn, void *data) { choreo_post(c, 1, fn, data, 0); }
 static void b_AChoreographer_postFrameCallbackDelayed64(tl_choreo *c, void *fn, void *data, uint32_t ms) { choreo_post(c, 1, fn, data, ms); }
 static void b_AChoreographer_postVsyncCallback(tl_choreo *c, void *fn, void *data) { choreo_post(c, 2, fn, data, 0); }
-/* The refresh rate never changes: a callback is told 60 Hz once, when it registers. */
+/* The refresh rate never changes: a callback is told the display rate once, when it registers. */
 static void b_AChoreographer_registerRefreshRateCallback(tl_choreo *c, void *fn, void *data)
 {
     if (!c || !fn) return;
