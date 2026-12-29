@@ -79,6 +79,8 @@ enum LCAndroidEngine {
     typealias AotProgressCb = @convention(c) (UnsafeMutableRawPointer?, Int32, Int32, UnsafePointer<CChar>?) -> Void
     typealias AotPrepareFn = @convention(c) (UnsafePointer<UnsafePointer<CChar>?>?, Int32, UnsafePointer<CChar>, UnsafePointer<UInt8>?, Int, UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>, AotProgressCb?, UnsafeMutableRawPointer?, UnsafeMutablePointer<CChar>, Int) -> Int32
     typealias ChainFn = @convention(c) (UnsafePointer<CChar>) -> Int32
+    struct Perf { var fps: Double = 0; var meanMs: Double = 0; var maxMs: Double = 0 }
+    typealias PerfFn = @convention(c) (UnsafeMutablePointer<Perf>) -> Void
     typealias SetAotDirFn = @convention(c) (UnsafePointer<CChar>?) -> Void
 
     // MARK: metadata
@@ -121,6 +123,23 @@ enum LCAndroidEngine {
         guard let fn = sym("husk_tl_attempt_log", as: LogFn.self), let raw = fn() else { return "" }
         defer { sym("husk_tl_free", as: FreeFn.self)?(raw) }
         return String(cString: raw)
+    }
+
+    /// Frames the engine presented since the last call (husk_unity_perf).
+    static var perfFps: Double {
+        guard let fn = sym("husk_unity_perf_snapshot", as: PerfFn.self) else { return 0 }
+        var perf = Perf(); fn(&perf); return perf.fps
+    }
+
+    /// Render scale (pixels per point). 1.5 = 流畅 (44% fewer pixels than 2x:
+    /// the Java UI is software-rendered and uploaded full-frame each frame,
+    /// so pixel count is the frame-rate lever), 2 = 清晰 (Husk's default).
+    static var renderScale: CGFloat {
+        get {
+            let v = UserDefaults.standard.double(forKey: "LCAndroidRenderScale")
+            return v > 0 ? CGFloat(v) : 1.5
+        }
+        set { UserDefaults.standard.set(Double(newValue), forKey: "LCAndroidRenderScale") }
     }
 
     static func touch(phase: Int32, id: Int32, x: Float, y: Float) {
@@ -235,6 +254,8 @@ enum LCAndroidEngine {
                            layer: CALayer, width: Int, height: Int, density: Float,
                            sharedStorage: String) -> Bool {
         guard load() else { return false }
+        // Engine frame pacing follows the display (120 Hz on ProMotion); see engine/patches/0003.
+        setenv("TL_REFRESH_HZ", String(UIScreen.main.maximumFramesPerSecond), 1)
         prepareLaunchJITLess()
         for split in splits.prefix(3) {
             split.withCString { sym("husk_native_add_package", as: AddPackageFn.self)?($0) }
