@@ -5,11 +5,18 @@ import android.os.Looper;
 import android.os.SystemClock;
 import java.util.ArrayList;
 
-/** Frames at 60 Hz on the main looper: input is already in, then animations, then the window's traversal (ViewRoot). */
+/** Frames at the display refresh rate (TL_REFRESH_HZ, host-provided; 60 default) on the main looper: input is already in, then animations, then the window's traversal (ViewRoot). */
 public final class Choreographer {
     public interface FrameCallback { void doFrame(long frameTimeNanos); }
     public static final int CALLBACK_INPUT = 0, CALLBACK_ANIMATION = 1, CALLBACK_INSETS_ANIMATION = 2, CALLBACK_TRAVERSAL = 3, CALLBACK_COMMIT = 4;
-    private static final long FRAME_NS = 16_666_667L;
+    private static final long FRAME_NS = frameNs();
+    private static long frameNs() {
+        int hz = 60;
+        try { String e = System.getenv("TL_REFRESH_HZ"); if (e != null) hz = Integer.parseInt(e.trim()); } catch (Exception ignored) {}
+        if (hz < 30) hz = 30; if (hz > 240) hz = 240;
+        return 1_000_000_000L / hz;
+    }
+    public static int refreshHz() { return (int) (1_000_000_000L / FRAME_NS); }
     private static final ThreadLocal<Choreographer> sThread = new ThreadLocal<>();
     private static Choreographer sMain;
     private final Handler mHandler;
@@ -31,7 +38,7 @@ public final class Choreographer {
         return c;
     }
     public static Choreographer getMainThreadInstance() { if (sMain == null) sMain = new Choreographer(Looper.getMainLooper()); return sMain; }
-    public static long getFrameDelay() { return 16; }
+    public static long getFrameDelay() { return FRAME_NS / 1_000_000L; }
     public static void setFrameDelay(long d) {}
     public long getFrameTime() { return mLastFrameTimeNanos / 1_000_000L; }
     public long getFrameTimeNanos() { return mLastFrameTimeNanos; }
