@@ -28,6 +28,17 @@
 #include "husk-tl-internal.h"
 #include "husk-tl-ld.h"
 
+
+/* Display refresh rate: the host passes the screen's maximumFramesPerSecond as TL_REFRESH_HZ
+ * (120 on ProMotion); default 60 keeps upstream behaviour when unset. */
+static int tl_refresh_hz(void)
+{
+    static int hz;
+    if (!hz) { const char *e = getenv("TL_REFRESH_HZ"); hz = e ? atoi(e) : 60; if (hz < 30) hz = 30; if (hz > 240) hz = 240; }
+    return hz;
+}
+static int64_t tl_vsync_ns(void) { return 1000000000ll / tl_refresh_hz(); }
+
 void tl_nwindow_configure(int w, int h, void *layer);
 void *tl_nwindow_get(void);
 
@@ -583,6 +594,7 @@ bool tl_ui_has_frame(void);
 typedef struct {
     uint32_t prog, tex, vbo;
     int tw, th;
+    uint8_t *shadow;                /* CPU copy of what the texture holds, for dirty-band uploads */
 } overlay;
 
 static uint32_t ov_shader(uint32_t kind, const char *src)
@@ -634,12 +646,26 @@ static void ov_upload(overlay *o, const uint8_t *px, int w, int h)
     activeTex(0x84C0);
     bindTex(0x0DE1, o->tex);
     pixelStore(0x0CF5, 4);
-    if (o->tw != w || o->th != h) {
+    if (o->tw != w || o->th != h || !o->shadow) {
         texParam(0x0DE1, 0x2801, 0x2601); texParam(0x0DE1, 0x2800, 0x2601);
         texParam(0x0DE1, 0x2802, 0x812F); texParam(0x0DE1, 0x2803, 0x812F);
         texImage(0x0DE1, 0, 0x1908, w, h, 0, 0x1908, 0x1401, px);
+        free(o->shadow);
+        o->shadow = malloc((size_t)w * h * 4);
+        if (o->shadow) memcpy(o->shadow, px, (size_t)w * h * 4);
         o->tw = w; o->th = h;
-    } else texSub(0x0DE1, 0, 0, 0, w, h, 0x1908, 0x1401, px);
+        return;
+    }
+    /* Dirty-band upload: only the row range that changed since the last frame goes to the GPU.
+     * Scrolling usually dirties most rows (little saved, one memcmp pass spent); static screens,
+     * dialogs, keyboards and partial animations upload a fraction of the frame. */
+    size_t row = (size_t)w * 4;
+    int y0 = 0, y1 = h - 1;
+    while (y0 < h && !memcmp(o->shadow + (size_t)y0 * row, px + (size_t)y0 * row, row)) y0++;
+    if (y0 == h) return;            /* identical frame: nothing to upload */
+    while (y1 > y0 && !memcmp(o->shadow + (size_t)y1 * row, px + (size_t)y1 * row, row)) y1--;
+    texSub(0x0DE1, 0, 0, y0, w, y1 - y0 + 1, 0x1908, 0x1401, px + (size_t)y0 * row);
+    memcpy(o->shadow + (size_t)y0 * row, px + (size_t)y0 * row, (size_t)(y1 - y0 + 1) * row);
 }
 
 static void ov_draw(overlay *o, int vw, int vh)
@@ -1066,7 +1092,7 @@ static void *gl_main(void *arg)
             atomic_fetch_add(&A.frames, 1);
         }
         if (app_fresh) app_frame_shown(q);
-        next += 1000000000ll / 60;
+        next += tl_vsync_ns();
         int64_t late = now_ns() - next;
         if (late > 100000000ll) next = now_ns();
         else if (late < 0 && !sync) { struct timespec ts = { 0, (long)(-late) }; nanosleep(&ts, NULL); }
