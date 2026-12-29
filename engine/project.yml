@@ -21,6 +21,18 @@ targets:
           - "husk-console-host.c"
           - "husk-tl-unity-app.h"
       - path: shim
+    dependencies:
+      - framework: AudioToolbox
+      - framework: CoreText
+      - framework: CoreGraphics
+      - framework: ImageIO
+      - framework: WebKit
+      - framework: VideoToolbox
+      - framework: CoreMedia
+      - framework: CoreVideo
+      - framework: Accelerate
+      - framework: Security
+      - framework: UIKit
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.hange12138.AndroidEngine
@@ -40,24 +52,3 @@ targets:
           - "-lz"
           - "-lresolv"
           - "-lsqlite3"
-          - "-framework"
-          - "AudioToolbox"
-          - "-framework"
-          - "CoreText"
-          - "-framework"
-          - "CoreGraphics"
-          - "-framework"
-          - "ImageIO"
-          - "-framework"
-          - "WebKit"
-          - "-framework"
-          - "VideoToolbox"
-          - "-framework"
-          - "CoreMedia"
-          - "-framework"
-          - "CoreVideo"
-          - "-framework"
-          - "Accelerate"
-          - "-framework"
-          - "Security"
-          - "UIKit"
