@@ -13,6 +13,7 @@
 #include "husk-tl-dvm.h"
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreVideo/CoreVideo.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -714,6 +715,299 @@ static void ov_draw(overlay *o, int vw, int vh)
     draw(0x0005, 0, 4);
 }
 
+
+/* ---- GPU compositor layers (ALink/SurfaceFlinger direction): video frames and RenderNode layers
+ * are composited by the render thread from GPU textures instead of being drawn into the CPU
+ * screen bitmap. Video: 420v Y/UV planes uploaded as two textures, YUV->RGB in the shader --
+ * no Bitmap, no Surface software buffer, no CPU colour conversion. Layers: a RenderNode's
+ * bitmap is uploaded once per generation into a cached texture; scrolling/translation then
+ * only moves the quad, the content is not redrawn or re-uploaded. */
+typedef struct {
+    pthread_mutex_t lk;
+    CVPixelBufferRef pb;            /* latest decoded frame, retained; replaced by present */
+    int x, y, w, h;                 /* destination rect in screen pixels */
+    bool on, bt709;
+    uint64_t seq, shown;
+} video_layer;
+static video_layer V = { PTHREAD_MUTEX_INITIALIZER };
+
+/* Called from MediaCodec's release path (any thread): hand the decoded 420v frame to the
+ * compositor. Takes ownership of one retain of pb. Returns false when the frame is not 420v
+ * (caller falls back to the Bitmap path). */
+bool tl_video_present(void *pbv, int x, int y, int w, int h)
+{
+    CVPixelBufferRef pb = (CVPixelBufferRef)pbv;
+    if (!pb || w <= 0 || h <= 0) return false;
+    if (CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        || CVPixelBufferGetPlaneCount(pb) < 2) return false;
+    CFStringRef mtx = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
+    CGRect clean = CVImageBufferGetCleanRect(pb);
+    bool bt709 = mtx ? CFEqual(mtx, kCVImageBufferYCbCrMatrix_ITU_R_709_2)
+                     : (clean.size.width >= 1280 || clean.size.height >= 720);
+    if (mtx) CFRelease(mtx);
+    pthread_mutex_lock(&V.lk);
+    if (V.pb) CVPixelBufferRelease(V.pb);
+    V.pb = pb; V.x = x; V.y = y; V.w = w; V.h = h; V.bt709 = bt709; V.on = true; V.seq++;
+    pthread_mutex_unlock(&V.lk);
+    return true;
+}
+void tl_video_hide(void)
+{
+    pthread_mutex_lock(&V.lk);
+    if (V.pb) { CVPixelBufferRelease(V.pb); V.pb = NULL; }
+    if (V.on) { V.on = false; V.seq++; }
+    pthread_mutex_unlock(&V.lk);
+}
+static uint64_t video_seq(void) { pthread_mutex_lock(&V.lk); uint64_t q = V.seq; pthread_mutex_unlock(&V.lk); return q; }
+
+typedef struct {
+    uint32_t prog, vbo, ytex, uvtex;
+    int yw, yh, uvw, uvh;
+    uint64_t uploaded;
+} video_gl;
+static void video_gl_init(video_gl *g)
+{
+    static const char *vs = "attribute vec2 p; varying vec2 t; void main() { t = vec2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5); gl_Position = vec4(p, 0.0, 1.0); }";
+    static const char *fs =
+        "precision mediump float; uniform sampler2D ytex; uniform sampler2D uvtex; uniform mat3 conv; varying vec2 t;"
+        "void main() { float y = texture2D(ytex, t).r; vec2 uv = texture2D(uvtex, t).ra;"
+        " vec3 yuv = vec3(y - 0.0625, uv.x - 0.5, uv.y - 0.5); gl_FragColor = vec4(conv * yuv, 1.0); }";
+    uint32_t (*createProgram)(void) = gl_fn("glCreateProgram");
+    void (*attach)(uint32_t, uint32_t) = gl_fn("glAttachShader");
+    void (*bindAttrib)(uint32_t, uint32_t, const char *) = gl_fn("glBindAttribLocation");
+    void (*link)(uint32_t) = gl_fn("glLinkProgram");
+    void (*genTex)(int32_t, uint32_t *) = gl_fn("glGenTextures");
+    void (*genBuf)(int32_t, uint32_t *) = gl_fn("glGenBuffers");
+    void (*bindBuf)(uint32_t, uint32_t) = gl_fn("glBindBuffer");
+    void (*bufData)(uint32_t, intptr_t, const void *, uint32_t) = gl_fn("glBufferData");
+    g->prog = createProgram();
+    attach(g->prog, ov_shader(0x8B31, vs));
+    attach(g->prog, ov_shader(0x8B30, fs));
+    bindAttrib(g->prog, 0, "p");
+    link(g->prog);
+    genTex(1, &g->ytex); genTex(1, &g->uvtex);
+    static const float quad[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
+    genBuf(1, &g->vbo);
+    bindBuf(0x8892, g->vbo);
+    bufData(0x8892, sizeof(quad), quad, 0x88E4);
+}
+/* Upload one plane honouring its row stride (GL_UNPACK_ROW_LENGTH is ES3; ES2 ANGLE accepts it
+ * as an extension enum, and rows are usually tightly packed after clean-rect crop -- when the
+ * stride differs we upload row by row into a preallocated texture). */
+static void plane_upload(uint32_t tex, const uint8_t *base, int w, int h, size_t stride, uint32_t format, int *tw, int *th)
+{
+    void (*bindTex)(uint32_t, uint32_t) = gl_fn("glBindTexture");
+    void (*texParam)(uint32_t, uint32_t, int32_t) = gl_fn("glTexParameteri");
+    void (*texImage)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, const void *) = gl_fn("glTexImage2D");
+    void (*texSub)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, const void *) = gl_fn("glTexSubImage2D");
+    void (*pixelStore)(uint32_t, int32_t) = gl_fn("glPixelStorei");
+    bindTex(0x0DE1, tex);
+    pixelStore(0x0CF5, 1);
+    int bpp = format == 0x190A ? 2 : 1;                 /* LUMINANCE_ALPHA / LUMINANCE */
+    if (*tw != w || *th != h) {
+        texParam(0x0DE1, 0x2801, 0x2601); texParam(0x0DE1, 0x2800, 0x2601);
+        texParam(0x0DE1, 0x2802, 0x812F); texParam(0x0DE1, 0x2803, 0x812F);
+        texImage(0x0DE1, 0, (int32_t)format, w, h, 0, format, 0x1401, NULL);
+        *tw = w; *th = h;
+    }
+    if ((int)stride == w * bpp) texSub(0x0DE1, 0, 0, 0, w, h, format, 0x1401, base);
+    else for (int y = 0; y < h; y++) texSub(0x0DE1, 0, 0, y, w, 1, format, 0x1401, base + (size_t)y * stride);
+    pixelStore(0x0CF5, 4);
+}
+static void video_draw(video_gl *g, int vw, int vh)
+{
+    pthread_mutex_lock(&V.lk);
+    CVPixelBufferRef pb = V.pb ? CVPixelBufferRetain(V.pb) : NULL;
+    int x = V.x, y = V.y, w = V.w, h = V.h; bool on = V.on, bt709 = V.bt709;
+    uint64_t seq = V.seq;
+    pthread_mutex_unlock(&V.lk);
+    if (!on || !pb) { if (pb) CVPixelBufferRelease(pb); return; }
+    if (seq != g->uploaded) {
+        CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+        CGRect r = CVImageBufferGetCleanRect(pb);
+        int cx = (int)r.origin.x, cy = (int)r.origin.y;
+        int cw = (int)r.size.width, ch = (int)r.size.height;
+        if (cw <= 0 || ch <= 0) { cx = cy = 0; cw = (int)CVPixelBufferGetWidth(pb); ch = (int)CVPixelBufferGetHeight(pb); }
+        const uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+        const uint8_t *uvp = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+        void (*activeTex)(uint32_t) = gl_fn("glActiveTexture");
+        if (yp && uvp) {
+            activeTex(0x84C0);
+            plane_upload(g->ytex, yp + (size_t)cy * CVPixelBufferGetBytesPerRowOfPlane(pb, 0) + cx,
+                         cw, ch, CVPixelBufferGetBytesPerRowOfPlane(pb, 0), 0x1909, &g->yw, &g->yh);
+            activeTex(0x84C1);
+            plane_upload(g->uvtex, uvp + (size_t)(cy / 2) * CVPixelBufferGetBytesPerRowOfPlane(pb, 1) + (cx & ~1),
+                         cw / 2, ch / 2, CVPixelBufferGetBytesPerRowOfPlane(pb, 1), 0x190A, &g->uvw, &g->uvh);
+            g->uploaded = seq;
+        }
+        CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    }
+    CVPixelBufferRelease(pb);
+    if (!g->yw) return;
+    void (*viewport)(int32_t, int32_t, int32_t, int32_t) = gl_fn("glViewport");
+    void (*useProgram)(uint32_t) = gl_fn("glUseProgram");
+    void (*disable)(uint32_t) = gl_fn("glDisable");
+    void (*bindTex)(uint32_t, uint32_t) = gl_fn("glBindTexture");
+    void (*bindBuf)(uint32_t, uint32_t) = gl_fn("glBindBuffer");
+    void (*attrPtr)(uint32_t, int32_t, uint32_t, uint8_t, int32_t, const void *) = gl_fn("glVertexAttribPointer");
+    void (*enableAttr)(uint32_t) = gl_fn("glEnableVertexAttribArray");
+    void (*draw)(uint32_t, int32_t, int32_t) = gl_fn("glDrawArrays");
+    void (*activeTex)(uint32_t) = gl_fn("glActiveTexture");
+    int32_t (*getLoc)(uint32_t, const char *) = gl_fn("glGetUniformLocation");
+    void (*uniform1i)(int32_t, int32_t) = gl_fn("glUniform1i");
+    void (*uniformMat3)(int32_t, int32_t, uint8_t, const float *) = gl_fn("glUniformMatrix3fv");
+    /* BT.709 / BT.601 limited-range YUV->RGB, column-major for glUniformMatrix3fv */
+    static const float m709[9] = { 1.164f, 1.164f, 1.164f, 0.0f, -0.213f, 2.115f, 1.793f, -0.533f, 0.0f };
+    static const float m601[9] = { 1.164f, 1.164f, 1.164f, 0.0f, -0.392f, 2.017f, 1.596f, -0.813f, 0.0f };
+    viewport(x, vh - y - h, w, h);
+    disable(0x0B71); disable(0x0B44); disable(0x0C11); disable(0x0B90); disable(0x0BE2);
+    useProgram(g->prog);
+    activeTex(0x84C0); bindTex(0x0DE1, g->ytex);
+    activeTex(0x84C1); bindTex(0x0DE1, g->uvtex);
+    uniform1i(getLoc(g->prog, "ytex"), 0);
+    uniform1i(getLoc(g->prog, "uvtex"), 1);
+    uniformMat3(getLoc(g->prog, "conv"), 1, 0, bt709 ? m709 : m601);
+    bindBuf(0x8892, g->vbo);
+    attrPtr(0, 2, 0x1406, 0, 0, NULL);
+    enableAttr(0);
+    draw(0x0005, 0, 4);
+    activeTex(0x84C0);
+    viewport(0, 0, vw, vh);
+}
+
+/* RenderNode GPU layers: queued by Java during drawAll, committed with the UI frame. */
+#define MAX_LAYERS 64
+typedef struct {
+    int64_t id;
+    uint8_t *px;                    /* copied pixels, only when generation changed (pending upload) */
+    int w, h, gen;
+    int x, y, dw, dh;               /* destination rect (translation/scale applied in Java) */
+    int alpha;
+    bool used;
+} layer_item;
+static struct {
+    pthread_mutex_t lk;
+    layer_item items[MAX_LAYERS]; int n;            /* committed frame */
+    layer_item pending[MAX_LAYERS]; int npending;   /* being queued by the UI thread */
+    uint64_t seq;
+} LY = { PTHREAD_MUTEX_INITIALIZER };
+void tl_layer_begin(void)
+{
+    pthread_mutex_lock(&LY.lk);
+    for (int i = 0; i < LY.npending; i++) free(LY.pending[i].px);
+    LY.npending = 0;
+    pthread_mutex_unlock(&LY.lk);
+}
+/* px is borrowed; copied only when (id, generation, size) is new to the committed frame. */
+void tl_layer_queue(int64_t id, const uint8_t *px, int w, int h, int gen, int x, int y, int dw, int dh, int alpha)
+{
+    if (!px || w <= 0 || h <= 0 || dw <= 0 || dh <= 0) return;
+    pthread_mutex_lock(&LY.lk);
+    if (LY.npending < MAX_LAYERS) {
+        layer_item *it = &LY.pending[LY.npending++];
+        memset(it, 0, sizeof(*it));
+        it->id = id; it->w = w; it->h = h; it->gen = gen;
+        it->x = x; it->y = y; it->dw = dw; it->dh = dh; it->alpha = alpha; it->used = true;
+        bool cached = false;
+        for (int i = 0; i < LY.n; i++)
+            if (LY.items[i].id == id && LY.items[i].gen == gen && LY.items[i].w == w && LY.items[i].h == h) cached = true;
+        if (!cached) {
+            it->px = malloc((size_t)w * h * 4);
+            if (it->px) memcpy(it->px, px, (size_t)w * h * 4);
+        }
+    }
+    pthread_mutex_unlock(&LY.lk);
+}
+void tl_layer_commit(void)
+{
+    pthread_mutex_lock(&LY.lk);
+    for (int i = 0; i < LY.n; i++) free(LY.items[i].px);
+    memcpy(LY.items, LY.pending, sizeof(layer_item) * (size_t)LY.npending);
+    LY.n = LY.npending; LY.npending = 0;
+    LY.seq++;
+    pthread_mutex_unlock(&LY.lk);
+}
+static uint64_t layer_seq(void) { pthread_mutex_lock(&LY.lk); uint64_t q = LY.seq; pthread_mutex_unlock(&LY.lk); return q; }
+void tl_compositor_reset(void)
+{
+    tl_video_hide();
+    pthread_mutex_lock(&LY.lk);
+    for (int i = 0; i < LY.n; i++) free(LY.items[i].px);
+    for (int i = 0; i < LY.npending; i++) free(LY.pending[i].px);
+    LY.n = LY.npending = 0; LY.seq++;
+    pthread_mutex_unlock(&LY.lk);
+}
+typedef struct { int64_t id; uint32_t tex; int w, h, gen; uint64_t last; } layer_tex;
+static layer_tex g_layer_tex[MAX_LAYERS];
+static void layers_draw(overlay *o, int vw, int vh, uint64_t frame_no)
+{
+    /* snapshot under lock; uploads happen with pixels still owned by LY.items */
+    pthread_mutex_lock(&LY.lk);
+    int n = LY.n;
+    layer_item items[MAX_LAYERS];
+    memcpy(items, LY.items, sizeof(layer_item) * (size_t)n);
+    void (*viewport)(int32_t, int32_t, int32_t, int32_t) = gl_fn("glViewport");
+    void (*useProgram)(uint32_t) = gl_fn("glUseProgram");
+    void (*enable)(uint32_t) = gl_fn("glEnable");
+    void (*disable)(uint32_t) = gl_fn("glDisable");
+    void (*blendFunc)(uint32_t, uint32_t) = gl_fn("glBlendFunc");
+    void (*blendFuncSep)(uint32_t, uint32_t, uint32_t, uint32_t) = gl_fn("glBlendFuncSeparate");
+    void (*blendColor)(float, float, float, float) = gl_fn("glBlendColor");
+    void (*bindTex)(uint32_t, uint32_t) = gl_fn("glBindTexture");
+    void (*bindBuf)(uint32_t, uint32_t) = gl_fn("glBindBuffer");
+    void (*attrPtr)(uint32_t, int32_t, uint32_t, uint8_t, int32_t, const void *) = gl_fn("glVertexAttribPointer");
+    void (*enableAttr)(uint32_t) = gl_fn("glEnableVertexAttribArray");
+    void (*draw)(uint32_t, int32_t, int32_t) = gl_fn("glDrawArrays");
+    void (*activeTex)(uint32_t) = gl_fn("glActiveTexture");
+    void (*genTex)(int32_t, uint32_t *) = gl_fn("glGenTextures");
+    void (*texParam)(uint32_t, uint32_t, int32_t) = gl_fn("glTexParameteri");
+    void (*texImage)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, const void *) = gl_fn("glTexImage2D");
+    void (*pixelStore)(uint32_t, int32_t) = gl_fn("glPixelStorei");
+    if (n > 0) {
+        disable(0x0B71); disable(0x0B44); disable(0x0C11); disable(0x0B90);
+        enable(0x0BE2);
+        blendFunc(1, 0x0303);                       /* premultiplied */
+        useProgram(o->prog);
+        activeTex(0x84C0);
+        bindBuf(0x8892, o->vbo);
+        attrPtr(0, 2, 0x1406, 0, 0, NULL);
+        enableAttr(0);
+        pixelStore(0x0CF5, 4);
+    }
+    for (int i = 0; i < n; i++) {
+        layer_item *it = &items[i];
+        layer_tex *lt = NULL;
+        for (int k = 0; k < MAX_LAYERS; k++) if (g_layer_tex[k].tex && g_layer_tex[k].id == it->id) lt = &g_layer_tex[k];
+        if (!lt) for (int k = 0; k < MAX_LAYERS; k++) if (!g_layer_tex[k].tex) { lt = &g_layer_tex[k]; lt->id = it->id; genTex(1, &lt->tex); lt->gen = -1; break; }
+        if (!lt) continue;
+        lt->last = frame_no;
+        bindTex(0x0DE1, lt->tex);
+        if (lt->gen != it->gen || lt->w != it->w || lt->h != it->h) {
+            if (!it->px) continue;                  /* cache was evicted but Java sent no pixels */
+            texParam(0x0DE1, 0x2801, 0x2601); texParam(0x0DE1, 0x2800, 0x2601);
+            texParam(0x0DE1, 0x2802, 0x812F); texParam(0x0DE1, 0x2803, 0x812F);
+            texImage(0x0DE1, 0, 0x1908, it->w, it->h, 0, 0x1908, 0x1401, it->px);
+            lt->w = it->w; lt->h = it->h; lt->gen = it->gen;
+        }
+        /* node alpha through the constant blend colour (premultiplied content) */
+        if (blendFuncSep && blendColor) {
+            blendColor(0, 0, 0, it->alpha / 255.0f);
+            blendFuncSep(0x8003, 0x0303, 0x8003, 0x0303);   /* CONSTANT_ALPHA, ONE_MINUS_SRC_ALPHA */
+        }
+        viewport(it->x, vh - it->y - it->dh, it->dw, it->dh);
+        draw(0x0005, 0, 4);
+    }
+    if (n > 0) viewport(0, 0, vw, vh);
+    pthread_mutex_unlock(&LY.lk);
+    /* evict textures unused for a while (deleted on the render thread, their owner) */
+    void (*delTex)(int32_t, const uint32_t *) = gl_fn("glDeleteTextures");
+    for (int k = 0; k < MAX_LAYERS; k++)
+        if (g_layer_tex[k].tex && frame_no > g_layer_tex[k].last + 600) {
+            delTex(1, &g_layer_tex[k].tex);
+            memset(&g_layer_tex[k], 0, sizeof(g_layer_tex[k]));
+        }
+}
+
 /* ---- EGL for the app's own threads (a GLSurfaceView copied into the app, an engine's GL thread, EGL14 users)
  *
  * The app's contexts are real ANGLE contexts made on its threads, sharing the render thread's objects. A window surface is a pbuffer
@@ -1004,7 +1298,9 @@ static void *gl_main(void *arg)
     if (!ui || !surf || !makeCurrent(dpy, surf, surf, ui)) { tl_log_line("javaapp: no GL context"); return NULL; }
     if (swapInterval) swapInterval(dpy, 1);
     overlay ov = { 0 }, appov = { 0 }, appup = { 0 };
+    video_gl vgl = { 0 };
     ov_init(&ov);
+    video_gl_init(&vgl);
     ov_init_flip(&appov, true);
     ov_init_flip(&appup, true);
     g_render_thread = pthread_self();
@@ -1012,7 +1308,7 @@ static void *gl_main(void *arg)
     E2.dpy = dpy; E2.cfg = cfg; E2.ui = ui; E2.es3 = es3; E2.ready = true;
     pthread_cond_broadcast(&E2.cv);
     pthread_mutex_unlock(&E2.lk);
-    uint64_t app_seq = 0;
+    uint64_t app_seq = 0, vid_seq = 0, lay_seq = 0;
     int held = 0;
     void (*clearColor)(float, float, float, float) = gl_fn("glClearColor");
     void (*clear)(uint32_t) = gl_fn("glClear");
@@ -1102,11 +1398,16 @@ static void *gl_main(void *arg)
         uint64_t q = app_frame_seq();
         bool app_fresh = q != app_seq;
         app_seq = q;
-        if (drew || fresh || app_fresh) {
+        uint64_t vq = video_seq(), lq = layer_seq();
+        bool vid_fresh = vq != vid_seq, lay_fresh = lq != lay_seq;
+        vid_seq = vq; lay_seq = lq;
+        if (drew || fresh || app_fresh || vid_fresh || lay_fresh) {
             makeCurrent(dpy, surf, surf, ui);
             if (!app) { clearColor(0, 0, 0, tl_web_any_visible() && !app_frame_on() ? 0 : 1); clear(0x4000); }     /* web views show through from under the screen */
             if (!app) app_frame_draw(&appov, &appup, A.cfg.width, A.cfg.height);
+            if (!app) video_draw(&vgl, A.cfg.width, A.cfg.height);   /* under the window's views, like a SurfaceView */
             if (tl_ui_has_frame()) ov_draw(&ov, A.cfg.width, A.cfg.height);
+            if (!app) layers_draw(&ov, A.cfg.width, A.cfg.height, atomic_load(&A.frames));
             swapBuffers(dpy, surf);
             atomic_fetch_add(&A.frames, 1);
         }
@@ -1341,6 +1642,7 @@ void tl_javaapp_stop(void)
     pthread_cond_broadcast(&E2.cv);
     pthread_mutex_unlock(&E2.lk);
     tl_ui_frame_reset();
+    tl_compositor_reset();
     pthread_mutex_lock(&A.q_lock); A.qn = 0; pthread_mutex_unlock(&A.q_lock);
     jvalue r;
     if (tl_dvm_defines_class("husk/AppRunner")) tl_dvm_call_static("husk/AppRunner", "resetSession", "()V", NULL, &r);
