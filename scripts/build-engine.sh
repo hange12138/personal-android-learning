@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build AndroidEngine.framework (Husk translation layer only, packaged as
 # a LiveContainer UIAddOn plugin) on macOS CI.
-# Assumes: cwd = repo root, upstream/Husk cloned at pinned ref,
+# Assumes: cwd = repo root; engine source lives in engine/src (our own tree).
 # Xcode selected, xcodegen + JDK 17 installed (JAVA_HOME set).
 # Self-use stage: java-runtime/android-system/ANGLE are extracted from the
 # official Husk IPA (not in git). Do not redistribute the artifact publicly;
@@ -11,19 +11,13 @@ set -euo pipefail
 HUSK_IPA_VERSION="${HUSK_IPA_VERSION:-3.5.1}"
 R8_VERSION="${R8_VERSION:-8.5.35}"
 
-echo "== Apply engine patches (our fork layer over pinned Husk) =="
-for patch in engine/patches/*.patch; do
-  echo "applying $patch"
-  git -C upstream/Husk apply --check "$PWD/$patch"
-  git -C upstream/Husk apply "$PWD/$patch"
-done
 
 echo "== Build Java framework dex =="
 curl -fsSL -o r8.jar \
   "https://dl.google.com/dl/android/maven2/com/android/tools/r8/${R8_VERSION}/r8-${R8_VERSION}.jar"
 mkdir -p build
 HUSK_JDK="$JAVA_HOME" HUSK_D8="$PWD/r8.jar" \
-  upstream/Husk/src/java-framework/build.sh "$PWD/build/husk-framework.dex"
+  engine/src/java-framework/build.sh "$PWD/build/husk-framework.dex"
 ls -lh build/husk-framework*.dex
 
 echo "== Extract runtime resources from official Husk IPA =="
@@ -45,7 +39,7 @@ cp -R "$APP/android-system" build/module/
 cp "$APP/Frameworks/libANGLE-shared.dylib" build/module/
 # Our own dex wins over the extracted one.
 cp build/husk-framework.dex build/husk-framework-core.dex build/module/java-runtime/
-cp upstream/Husk/src/app/Husk/Resources/cacert.pem build/module/
+cp engine/src/cacert.pem build/module/
 du -sh build/module/*
 
 echo "== Generate engine project =="
