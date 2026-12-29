@@ -595,6 +595,7 @@ typedef struct {
     uint32_t prog, tex, vbo;
     int tw, th;
     uint8_t *shadow;                /* CPU copy of what the texture holds, for dirty-band uploads */
+    bool shadow_valid;              /* false after a full-frame upload that skipped the shadow copy */
 } overlay;
 
 static uint32_t ov_shader(uint32_t kind, const char *src)
@@ -653,6 +654,7 @@ static void ov_upload(overlay *o, const uint8_t *px, int w, int h)
         free(o->shadow);
         o->shadow = malloc((size_t)w * h * 4);
         if (o->shadow) memcpy(o->shadow, px, (size_t)w * h * 4);
+        o->shadow_valid = o->shadow != NULL;
         o->tw = w; o->th = h;
         return;
     }
@@ -660,10 +662,26 @@ static void ov_upload(overlay *o, const uint8_t *px, int w, int h)
      * Scrolling usually dirties most rows (little saved, one memcmp pass spent); static screens,
      * dialogs, keyboards and partial animations upload a fraction of the frame. */
     size_t row = (size_t)w * 4;
+    if (!o->shadow_valid) {
+        /* Previous frame was a full upload without a shadow copy (video): upload whole, rebuild
+         * the shadow this time so identical-frame detection resumes when the picture settles. */
+        texSub(0x0DE1, 0, 0, 0, w, h, 0x1908, 0x1401, px);
+        memcpy(o->shadow, px, row * (size_t)h);
+        o->shadow_valid = true;
+        return;
+    }
     int y0 = 0, y1 = h - 1;
     while (y0 < h && !memcmp(o->shadow + (size_t)y0 * row, px + (size_t)y0 * row, row)) y0++;
     if (y0 == h) return;            /* identical frame: nothing to upload */
     while (y1 > y0 && !memcmp(o->shadow + (size_t)y1 * row, px + (size_t)y1 * row, row)) y1--;
+    if (y1 - y0 + 1 > h / 2) {
+        /* Most of the frame changed (video/scrolling): upload whole and skip the shadow copy this
+         * frame. Halves the CPU copies on the render thread, which also holds the frame lock the
+         * UI thread's present() waits on -- less tearing/flicker and higher fps during playback. */
+        texSub(0x0DE1, 0, 0, 0, w, h, 0x1908, 0x1401, px);
+        o->shadow_valid = false;
+        return;
+    }
     texSub(0x0DE1, 0, 0, y0, w, y1 - y0 + 1, 0x1908, 0x1401, px + (size_t)y0 * row);
     memcpy(o->shadow + (size_t)y0 * row, px + (size_t)y0 * row, (size_t)(y1 - y0 + 1) * row);
 }
