@@ -61,7 +61,8 @@ test -f "$FW_SRC/AndroidEngine"
 test -f "$FW_SRC/Info.plist"
 # UIAddOn entry point must be exported (constructor registers the settings
 # page; host probes lc_android_engine_ready to detect TweakLoader load).
-nm -gU "$FW_SRC/AndroidEngine" | grep -q " _lc_android_engine_ready$"
+nm -gU "$FW_SRC/AndroidEngine" > build/engine-symbols.txt
+grep -q " _lc_android_engine_ready$" build/engine-symbols.txt
 rm -rf dist && mkdir -p dist/AndroidEngine.framework/Frameworks
 cp -R "$FW_SRC/" dist/AndroidEngine.framework/
 cp build/module/libANGLE-shared.dylib dist/AndroidEngine.framework/Frameworks/
