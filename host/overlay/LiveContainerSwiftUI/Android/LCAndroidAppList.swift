@@ -201,6 +201,11 @@ extension LCAppListViewController {
                 self?.resignEnginePlugin()
             })
         }
+        let scaleTitle = LCAndroidEngine.renderScale < 2
+            ? "画质：流畅（1.5x）→ 切到清晰（2x）" : "画质：清晰（2x）→ 切到流畅（1.5x）"
+        alert.addAction(UIAlertAction(title: scaleTitle, style: .default) { _ in
+            LCAndroidEngine.renderScale = LCAndroidEngine.renderScale < 2 ? 2 : 1.5
+        })
         if installed {
             alert.addAction(UIAlertAction(title: "删除引擎插件", style: .destructive) { [weak self] _ in
                 self?.deleteEnginePlugin()
