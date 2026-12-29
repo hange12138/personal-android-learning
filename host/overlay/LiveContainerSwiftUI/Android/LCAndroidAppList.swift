@@ -141,7 +141,12 @@ final class LCAndroidIconCell: UICollectionViewCell {
 extension LCAppListViewController {
     /// "+" menu entry: pick APK file(s) and import them into the grid.
     func chooseAPK() {
-        guard LCAndroidPlugin.isInstalled else {
+        LCAndroidPlugin.migrateLegacyIfNeeded()
+        if LCAndroidPlugin.isDisabled {
+            showAndroidError("引擎插件未启用：到「设置 → 插件管理」打开 AndroidEngine 的开关，并重启 LiveContainer。")
+            return
+        }
+        guard LCAndroidPlugin.isEnabled else {
             showAndroidError("还没导入引擎插件：点 + → 安卓设置 → 导入引擎插件，先装 AndroidEngine.framework.zip 再装 APK。")
             return
         }
@@ -164,16 +169,22 @@ extension LCAppListViewController {
         present(picker, animated: true)
     }
 
-    /// "+" menu entry: engine plugin management + JIT-less toggle.
+    /// "+" menu entry: plugin import/update. Day-to-day management (toggle,
+    /// version, JIT-less, log) lives in Settings → Add-ons → AndroidEngine,
+    /// registered by the plugin itself; this sheet is the bootstrap path
+    /// for when no plugin is installed yet.
     func showAndroidSettings() {
+        LCAndroidPlugin.migrateLegacyIfNeeded()
         let jitless = LCAndroidEngine.jitlessEnabled
         let cert = LCAndroidEngine.hasCertificate
         let installed = LCAndroidPlugin.isInstalled
         let message: String
-        if installed {
+        if LCAndroidPlugin.isDisabled {
+            message = "引擎插件 \(LCAndroidPlugin.version ?? "") 已导入但未启用：到「设置 → 插件管理」打开 AndroidEngine 的开关，并重启 LiveContainer。"
+        } else if installed {
             message = "引擎插件 \(LCAndroidPlugin.version ?? "") 已导入"
                 + (LCAndroidPlugin.needsSigning ? "，证书已更新，需要重签。" : "。")
-                + "免 JIT \(jitless ? "开" : "关")，证书\(cert ? "已导入" : "未导入")。"
+                + "开关/免 JIT/日志在「设置 → 插件管理 → AndroidEngine」。证书\(cert ? "已导入" : "未导入")。"
                 + (jitless && !cert ? "未导入证书时免 JIT 无法转换应用库，启动需要 JIT。" : "")
         } else {
             message = "未导入引擎插件。导入 AndroidEngine.framework.zip 后才能安装和运行 APK。"
@@ -185,18 +196,16 @@ extension LCAppListViewController {
             title: installed ? "更新引擎插件…" : "导入引擎插件…", style: .default) { [weak self] _ in
             self?.chooseEnginePlugin()
         })
-        if installed {
+        if LCAndroidPlugin.isEnabled {
             alert.addAction(UIAlertAction(title: "重签引擎插件", style: .default) { [weak self] _ in
                 self?.resignEnginePlugin()
             })
+        }
+        if installed {
             alert.addAction(UIAlertAction(title: "删除引擎插件", style: .destructive) { [weak self] _ in
                 self?.deleteEnginePlugin()
             })
         }
-        alert.addAction(UIAlertAction(
-            title: jitless ? "关闭免 JIT 启动" : "开启免 JIT 启动", style: .default) { _ in
-            LCAndroidEngine.jitlessEnabled.toggle()
-        })
         alert.addAction(UIAlertAction(title: "好", style: .cancel))
         alert.popoverPresentationController?.barButtonItem = navigationItem.leftBarButtonItems?.first
         present(alert, animated: true)
@@ -212,7 +221,7 @@ extension LCAppListViewController {
                 try await LCAndroidPlugin.importPlugin(from: url, progress: progress)
                 return LCAndroidEngine.isLoaded
                     ? "引擎插件已更新，杀掉 LiveContainer 重新打开后生效。"
-                    : "引擎插件 \(LCAndroidPlugin.version ?? "") 已导入，现在可以通过 APK 安装应用了。"
+                    : "引擎插件 \(LCAndroidPlugin.version ?? "") 已导入并出现在「设置 → 插件管理」里，重启 LiveContainer 后插件自动加载；现在也可以直接通过 APK 安装应用。"
             }
         }
         LCAndroidPickerDelegate.retained = delegate
@@ -269,7 +278,12 @@ extension LCAppListViewController {
 
     func launchAndroid(_ app: LCAndroidApp) {
         navigationItem.searchController?.searchBar.resignFirstResponder()
-        guard LCAndroidPlugin.isInstalled else {
+        LCAndroidPlugin.migrateLegacyIfNeeded()
+        if LCAndroidPlugin.isDisabled {
+            showAndroidError("引擎插件未启用：到「设置 → 插件管理」打开 AndroidEngine 的开关，并重启 LiveContainer。")
+            return
+        }
+        guard LCAndroidPlugin.isEnabled else {
             showAndroidError("未导入引擎插件：点 + → 安卓设置 → 导入引擎插件。")
             return
         }
