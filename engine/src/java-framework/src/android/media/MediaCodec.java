@@ -315,13 +315,13 @@ public final class MediaCodec {
             mDrawNs += System.nanoTime() - t0;
             /* Low-frequency present metering (native side reports decode time/frames/drops):
                one line per 300 rendered frames, ~10 s of 30 fps playback. */
-            if (++mRendered % 300 == 0)
-                android.util.Log.i("MediaCodec", mName + " present: " + mRendered + " rendered, " + mSkipped
-                        + " skipped, " + (mDrawNs / 1000000 / mRendered) + " ms avg draw, " + mOutW + "x" + mOutH);
+            if (++mRenderedCount % 300 == 0)
+                android.util.Log.i("MediaCodec", mName + " present: " + mRenderedCount + " rendered, " + mSkipped
+                        + " skipped, " + (mDrawNs / 1000000 / mRenderedCount) + " ms avg draw, " + mOutW + "x" + mOutH);
         }
     }
     private static final boolean TRACE = System.getenv("TL_MEDIA_TRACE") != null;
-    private int mDrawn, mSkipped, mRendered;
+    private int mDrawn, mSkipped, mRenderedCount;
     private long mDrawNs;
     private boolean mPresented;                        /* this codec put a frame in the compositor's video layer */
     private void draw(Out o) {

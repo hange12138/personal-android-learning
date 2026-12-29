@@ -182,8 +182,7 @@ public final class RenderNode {
         /* Dirty-region frame: the canvas clip is parent-clip ∩ dirty, so the parent clip
            cannot be read back for a layer reaching outside the dirty rectangle. Replay
            last frame's parameters when nothing about the layer changed; abort otherwise. */
-        if (c.huskDirty != null && !Rect.intersects(rx, ry, rx + rw, ry + rh,
-                c.huskDirty.left, c.huskDirty.top, c.huskDirty.right, c.huskDirty.bottom)) {
+        if (c.huskDirty != null && !c.huskDirty.intersects(rx, ry, rx + rw, ry + rh)) {
             husk.Gfx.Layer prev = husk.Gfx.layerPrevious(mId);
             if (prev != null && prev.x == x && prev.y == y && prev.dw == dw && prev.dh == dh
                     && prev.alpha == alpha && prev.generation == mBitmap.getGenerationId()) {
