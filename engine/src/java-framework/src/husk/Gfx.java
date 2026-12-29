@@ -62,6 +62,9 @@ public final class Gfx {
     public static native boolean pathContains(float[] path, int n, int fill, float x, float y);
     public static native float pathLength(float[] path, int n, float[] out);
 
-    /** The window's views, drawn: Husk's render thread puts them on screen over the app's GL. 0: nothing to show. */
+    /** The window's views, drawn: Husk's render thread puts them on screen over the app's GL. 0: nothing to show.
+     *  The pixels are borrowed, not copied: do not redraw into bm until awaitReusable(bm) returns. */
     public static native void present(long bm);
+    /** Wait until a previously presented bitmap is no longer being uploaded by the render thread. */
+    public static native void awaitReusable(long bm);
 }
