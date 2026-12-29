@@ -11,6 +11,13 @@ set -euo pipefail
 HUSK_IPA_VERSION="${HUSK_IPA_VERSION:-3.5.1}"
 R8_VERSION="${R8_VERSION:-8.5.35}"
 
+echo "== Apply engine patches (our fork layer over pinned Husk) =="
+for patch in engine/patches/*.patch; do
+  echo "applying $patch"
+  git -C upstream/Husk apply --check "$PWD/$patch"
+  git -C upstream/Husk apply "$PWD/$patch"
+done
+
 echo "== Build Java framework dex =="
 curl -fsSL -o r8.jar \
   "https://dl.google.com/dl/android/maven2/com/android/tools/r8/${R8_VERSION}/r8-${R8_VERSION}.jar"
