@@ -40,6 +40,12 @@ cp "$APP/Frameworks/libANGLE-shared.dylib" build/module/
 # Our own dex wins over the extracted one.
 cp build/husk-framework.dex build/husk-framework-core.dex build/module/java-runtime/
 cp engine/src/cacert.pem build/module/
+# Our bundled CJK font subset (Noto Sans CJK SC, OFL; GB2312+kana, ~4 MB total):
+# lands where /system/fonts resolves, so the engine's cascade and Skia both find it.
+mkdir -p build/module/android-system/fonts
+# Fetch Noto Sans CJK SC (OFL) at build time instead of storing binaries in git.
+curl -fsSL -o build/module/android-system/fonts/NotoSansCJK-Regular.otf https://github.com/notofonts/noto-cjk/raw/main/Sans/SubsetOTF/SC/NotoSansCJKsc-Regular.otf
+curl -fsSL -o build/module/android-system/fonts/NotoSansCJK-Bold.otf https://github.com/notofonts/noto-cjk/raw/main/Sans/SubsetOTF/SC/NotoSansCJKsc-Bold.otf
 du -sh build/module/*
 
 echo "== Generate engine project =="

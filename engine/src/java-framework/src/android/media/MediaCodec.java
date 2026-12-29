@@ -301,6 +301,30 @@ public final class MediaCodec {
         Surface s = mSurface;
         if (TRACE && mDrawn++ % 30 == 0) android.util.Log.d("MediaCodec", mName + ": frame " + mDrawn + " at " + o.pts + " (" + mSkipped + " skipped, " + (mDrawn > 1 ? mDrawNs / 1000000 / (mDrawn - 1) : 0) + " ms a draw) " + mOutW + "x" + mOutH + " to " + (s != null ? s.huskView : null));
         if (s == null || !s.isValid() || mOutW <= 0 || mOutH <= 0) return;
+        // Zero-copy: the decoded 420v frame goes straight to the GPU compositor at the
+        // SurfaceView's screen rect (Y/UV textures + shader). No Bitmap, no software Surface.
+        if (s.huskView != null && s.huskView.getWidth() > 0 && s.huskView.getHeight() > 0) {
+            int[] loc = new int[2];
+            s.huskView.getLocationOnScreen(loc);
+            int vw = s.huskView.getWidth(), vh = s.huskView.getHeight();
+            Rect dst = new Rect(loc[0], loc[1], loc[0] + vw, loc[1] + vh);
+            if (mScaling == VIDEO_SCALING_MODE_SCALE_TO_FIT_WITH_CROPPING) {
+                float sc = Math.max((float) vw / mOutW, (float) vh / mOutH);
+                int w = Math.round(mOutW * sc), h = Math.round(mOutH * sc);
+                dst.set(loc[0] + (vw - w) / 2, loc[1] + (vh - h) / 2, loc[0] + (vw + w) / 2, loc[1] + (vh + h) / 2);
+            }
+            if (husk.MediaCodecNative.presentFrame(o.frame, dst.left, dst.top, dst.width(), dst.height())) {
+                o.frame = 0;            /* compositor owns it now; release() must not free it */
+                s.huskView.huskSetVideo(true);
+                OnFrameRenderedListener l = mRendered;
+                if (l != null) {
+                    final long pts = o.pts, now = System.nanoTime();
+                    Handler h = mRenderedHandler;
+                    if (h != null) h.post(() -> l.onFrameRendered(this, pts, now)); else l.onFrameRendered(this, pts, now);
+                }
+                return;
+            }
+        }
         if (mFrame == null || mFrame.getWidth() != mOutW || mFrame.getHeight() != mOutH) mFrame = Bitmap.createBitmap(mOutW, mOutH, Bitmap.Config.ARGB_8888);
         if (!husk.MediaCodecNative.renderFrame(o.frame, mFrame)) return;
         Canvas c;
