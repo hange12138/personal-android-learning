@@ -140,6 +140,10 @@ final class LCAndroidIconCell: UICollectionViewCell {
 extension LCAppListViewController {
     /// "+" menu entry: pick APK file(s) and import them into the grid.
     func chooseAPK() {
+        guard LCAndroidPlugin.isInstalled else {
+            showAndroidError("还没导入引擎插件：点 + → 安卓设置 → 导入引擎插件，先装 AndroidEngine.framework.zip 再装 APK。")
+            return
+        }
         let picker = UIDocumentPickerViewController(
             forOpeningContentTypes: [UTType(filenameExtension: "apk") ?? .data], asCopy: true)
         picker.allowsMultipleSelection = true
@@ -159,18 +163,35 @@ extension LCAppListViewController {
         present(picker, animated: true)
     }
 
-    /// "+" menu entry: JIT-less toggle + certificate status (was the tab).
+    /// "+" menu entry: engine plugin management + JIT-less toggle.
     func showAndroidSettings() {
         let jitless = LCAndroidEngine.jitlessEnabled
         let cert = LCAndroidEngine.hasCertificate
-        let alert = UIAlertController(
-            title: "安卓设置",
-            message: LCAndroidEngine.isEmbedded
-                ? (jitless && !cert
-                   ? "未导入签名证书：先在「设置」里导入证书，免 JIT 才能转换应用库；否则启动需要 JIT。"
-                   : "引擎已内嵌。免 JIT \(jitless ? "开" : "关")，证书\(cert ? "已导入" : "未导入")。")
-                : "未找到内嵌的 AndroidEngine.framework，请用改造版 IPA 安装。",
-            preferredStyle: .actionSheet)
+        let installed = LCAndroidPlugin.isInstalled
+        let message: String
+        if installed {
+            message = "引擎插件 \(LCAndroidPlugin.version ?? "") 已导入"
+                + (LCAndroidPlugin.needsSigning ? "，证书已更新，需要重签。" : "。")
+                + "免 JIT \(jitless ? "开" : "关")，证书\(cert ? "已导入" : "未导入")。"
+                + (jitless && !cert ? "未导入证书时免 JIT 无法转换应用库，启动需要 JIT。" : "")
+        } else {
+            message = "未导入引擎插件。导入 AndroidEngine.framework.zip 后才能安装和运行 APK。"
+                + (cert ? "" : "另外还没导入签名证书，导入插件前请先在「设置」里导入。")
+        }
+        let alert = UIAlertController(title: "安卓设置", message: message,
+                                      preferredStyle: .actionSheet)
+        alert.addAction(UIAlertAction(
+            title: installed ? "更新引擎插件…" : "导入引擎插件…", style: .default) { [weak self] _ in
+            self?.chooseEnginePlugin()
+        })
+        if installed {
+            alert.addAction(UIAlertAction(title: "重签引擎插件", style: .default) { [weak self] _ in
+                self?.resignEnginePlugin()
+            })
+            alert.addAction(UIAlertAction(title: "删除引擎插件", style: .destructive) { [weak self] _ in
+                self?.deleteEnginePlugin()
+            })
+        }
         alert.addAction(UIAlertAction(
             title: jitless ? "关闭免 JIT 启动" : "开启免 JIT 启动", style: .default) { _ in
             LCAndroidEngine.jitlessEnabled.toggle()
@@ -180,8 +201,77 @@ extension LCAppListViewController {
         present(alert, animated: true)
     }
 
+    func chooseEnginePlugin() {
+        let types: [UTType] = [.zip, .folder]
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+        picker.allowsMultipleSelection = false
+        let delegate = LCAndroidPickerDelegate { [weak self] urls in
+            guard let self, let url = urls.first else { return }
+            self.runPluginTask { progress in
+                try await LCAndroidPlugin.importPlugin(from: url, progress: progress)
+                return LCAndroidEngine.isLoaded
+                    ? "引擎插件已更新，杀掉 LiveContainer 重新打开后生效。"
+                    : "引擎插件 \(LCAndroidPlugin.version ?? "") 已导入，现在可以通过 APK 安装应用了。"
+            }
+        }
+        LCAndroidPickerDelegate.retained = delegate
+        picker.delegate = delegate
+        present(picker, animated: true)
+    }
+
+    func resignEnginePlugin() {
+        runPluginTask { progress in
+            try await LCAndroidPlugin.sign(progress: progress)
+            return "引擎插件已重签。"
+        }
+    }
+
+    func deleteEnginePlugin() {
+        let alert = UIAlertController(
+            title: "删除引擎插件？",
+            message: "已安装的安卓应用和数据会保留，重新导入插件后可继续使用。",
+            preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "删除", style: .destructive) { [weak self] _ in
+            do { try LCAndroidPlugin.delete() }
+            catch { self?.showAndroidError(error.localizedDescription) }
+        })
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(alert, animated: true)
+    }
+
+    /// Run a plugin operation behind a progress alert, then show the result.
+    func runPluginTask(_ work: @escaping (@escaping @Sendable (String) -> Void) async throws -> String) {
+        let progressAlert = UIAlertController(title: "引擎插件", message: "正在处理…",
+                                              preferredStyle: .alert)
+        present(progressAlert, animated: true)
+        Task { @MainActor in
+            do {
+                let result = try await work { text in
+                    Task { @MainActor in progressAlert.message = text }
+                }
+                progressAlert.dismiss(animated: true) { [weak self] in
+                    self?.showAndroidInfo(result)
+                }
+            } catch {
+                progressAlert.dismiss(animated: true) { [weak self] in
+                    self?.showAndroidError(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func showAndroidInfo(_ message: String) {
+        let alert = UIAlertController(title: "完成", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "好", style: .default))
+        present(alert, animated: true)
+    }
+
     func launchAndroid(_ app: LCAndroidApp) {
         navigationItem.searchController?.searchBar.resignFirstResponder()
+        guard LCAndroidPlugin.isInstalled else {
+            showAndroidError("未导入引擎插件：点 + → 安卓设置 → 导入引擎插件。")
+            return
+        }
         if LCAndroidEngine.state != 0, LCAndroidEngine.loadedApk != app.baseApk {
             showAndroidError("引擎已启动过其他应用，请杀掉 LiveContainer 重新打开后再启动。")
             return
@@ -248,7 +338,7 @@ struct LCAndroidLaunchView: View {
             Color.black.ignoresSafeArea()
             if let error {
                 VStack(spacing: 16) {
-                    Text("免 JIT 准备失败").font(.headline).foregroundStyle(.white)
+                    Text("启动准备失败").font(.headline).foregroundStyle(.white)
                     Text(error).font(.footnote).foregroundStyle(.white.opacity(0.8))
                         .multilineTextAlignment(.center)
                     Button("关闭") { onClose() }
@@ -264,6 +354,9 @@ struct LCAndroidLaunchView: View {
         }
         .task {
             do {
+                try await LCAndroidPlugin.ensureReady { text in
+                    Task { @MainActor in preparing = text }
+                }
                 try await LCAndroidEngine.prepareJITLess(apks: app.allApks) { text in
                     Task { @MainActor in preparing = text }
                 }
