@@ -292,10 +292,6 @@ extension LCAppListViewController {
             showAndroidError("未导入引擎插件：点 + → 安卓设置 → 导入引擎插件。")
             return
         }
-        if LCAndroidEngine.state != 0, LCAndroidEngine.loadedApk != app.baseApk {
-            showAndroidError("引擎已启动过其他应用，请杀掉 LiveContainer 重新打开后再启动。")
-            return
-        }
         let host = UIHostingController(rootView: LCAndroidLaunchView(app: app) { [weak self] in
             self?.dismiss(animated: true)
         })
@@ -392,6 +388,12 @@ struct LCAndroidLaunchView: View {
                 }
                 try await LCAndroidEngine.prepareJITLess(apks: app.allApks) { text in
                     Task { @MainActor in preparing = text }
+                }
+                // Clear any previous session (exited, failed, or another app):
+                // launch only happens from idle, into this screen's layer.
+                if LCAndroidEngine.state != 0 {
+                    preparing = "正在关闭上一个应用…"
+                    await LCAndroidEngine.unload()
                 }
                 preparing = nil
             } catch {
