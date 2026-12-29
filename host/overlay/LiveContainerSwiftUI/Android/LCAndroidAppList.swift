@@ -112,9 +112,9 @@ final class LCAndroidIconCell: UICollectionViewCell {
     }
 
     func configure(_ app: LCAndroidApp) {
-        name.text = app.displayLabel
+        name.text = app.needs32Plugin ? app.displayLabel + " ·32位" : app.displayLabel
         accessibilityLabel = app.displayLabel
-        accessibilityValue = "Android"
+        accessibilityValue = app.needs32Plugin ? "Android 32位" : "Android"
         if let image = app.iconImage {
             icon.image = image
             icon.backgroundColor = .secondarySystemBackground
@@ -160,6 +160,9 @@ extension LCAppListViewController {
                 if let error = LCAndroidStore.shared.lastError {
                     self.showAndroidError(error)
                     LCAndroidStore.shared.lastError = nil
+                } else if let notice = LCAndroidStore.shared.lastNotice {
+                    self.showAndroidInfo(notice)
+                    LCAndroidStore.shared.lastNotice = nil
                 }
                 self.refresh()
             }
@@ -190,7 +193,12 @@ extension LCAppListViewController {
             message = "未导入引擎插件。导入 AndroidEngine.framework.zip 后才能安装和运行 APK。"
                 + (cert ? "" : "另外还没导入签名证书，导入插件前请先在「设置」里导入。")
         }
-        let alert = UIAlertController(title: "安卓设置", message: message,
+        let plugin32 = LCAndroid32Plugin.discover()
+        let message32 = plugin32 == nil
+            ? "32 位插件未放入（32 位应用需要时将 Android32.framework 放入插件文件夹）。"
+            : plugin32!.disabled ? "32 位插件已放入但未启用。"
+            : "32 位插件已就绪\(plugin32!.version.map { " \($0)" } ?? "")。"
+        let alert = UIAlertController(title: "安卓设置", message: message + message32,
                                       preferredStyle: .actionSheet)
         alert.addAction(UIAlertAction(
             title: installed ? "更新引擎插件…" : "导入引擎插件…", style: .default) { [weak self] _ in
@@ -293,6 +301,12 @@ extension LCAppListViewController {
             showAndroidError("未导入引擎插件：点 + → 安卓设置 → 导入引擎插件。")
             return
         }
+        if app.needs32Plugin, !LCAndroid32Plugin.isEnabled {
+            showAndroidError(LCAndroid32Plugin.isInstalled
+                ? LCAndroid32Plugin.disabledMessage
+                : LCAndroid32Plugin.missingMessage)
+            return
+        }
         let host = UIHostingController(rootView: LCAndroidLaunchView(app: app) { [weak self] in
             self?.dismiss(animated: true)
         })
@@ -386,6 +400,10 @@ struct LCAndroidLaunchView: View {
             do {
                 try await LCAndroidPlugin.ensureReady { text in
                     Task { @MainActor in preparing = text }
+                }
+                if app.needs32Plugin {
+                    preparing = "正在加载 32 位插件…"
+                    try LCAndroid32Plugin.ensureReady()
                 }
                 try await LCAndroidEngine.prepareJITLess(apks: app.allApks) { text in
                     Task { @MainActor in preparing = text }

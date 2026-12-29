@@ -10,6 +10,11 @@ struct LCAndroidApp: Identifiable {
     var engine: String?
     var orientation: Int32  // 1 portrait, 0 landscape, -1 unknown
     var metaVersion: Int = 0
+    /// Native ABIs from lib/<abi>/ at import (meta.json "abis").
+    var abis: [String] = []
+    /// 32-bit-only native app: needs the optional Android32 plugin
+    /// (LCAndroid32Plugin) to launch.
+    var needs32Plugin: Bool { LCAndroidABI.needs32Plugin(abis) }
     var id: String { packageName }
     /// Real app name; if metadata parsing found none, the package's last
     /// component beats showing the whole package name in the grid.
@@ -38,6 +43,8 @@ final class LCAndroidStore: ObservableObject {
     @Published var apps: [LCAndroidApp] = []
     @Published var busy: String?
     @Published var lastError: String?
+    /// Non-fatal notice after import (e.g. 32-bit app needs the plugin).
+    @Published var lastNotice: String?
 
     nonisolated static var root: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -69,6 +76,7 @@ final class LCAndroidStore: ObservableObject {
                 app.engine = meta["engine"] as? String
                 app.orientation = Int32(meta["orientation"] as? Int ?? -1)
                 app.metaVersion = meta["metaVersion"] as? Int ?? 0
+                app.abis = meta["abis"] as? [String] ?? []
             }
             return app
         }.sorted { $0.displayLabel.localizedCaseInsensitiveCompare($1.displayLabel) == .orderedAscending }
@@ -79,7 +87,7 @@ final class LCAndroidStore: ObservableObject {
     /// name and no icon; re-read name+icon from the stored APKs once.
     private var backfilling = false
     private func backfillMetadata() {
-        let stale = apps.filter { $0.metaVersion < 2 }
+        let stale = apps.filter { $0.metaVersion < 3 }
         guard !stale.isEmpty, !backfilling else { return }
         backfilling = true
         Task.detached(priority: .utility) {
@@ -92,7 +100,8 @@ final class LCAndroidStore: ObservableObject {
                 var meta = (try? Data(contentsOf: metaURL))
                     .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
                 if let label = described.label { meta["label"] = label }
-                meta["metaVersion"] = 2
+                if meta["abis"] == nil { meta["abis"] = LCAndroidABI.detect(apks: app.allApks) }
+                meta["metaVersion"] = 3
                 if let data = try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted]) {
                     try? data.write(to: metaURL)
                 }
@@ -171,9 +180,11 @@ final class LCAndroidStore: ObservableObject {
                 try? icon.write(to: dir.appendingPathComponent("icon.png"))
             }
             let report = LCAndroidEngine.scan(apks: apks)
+            let abis = LCAndroidABI.detect(apks: apks)
             let meta: [String: Any] = [
                 "label": described.label ?? package,
-                "metaVersion": 2,
+                "metaVersion": 3,
+                "abis": abis,
                 "engine": (report["engine"] as? String) ?? "Java",
                 "orientation": Int(LCAndroidEngine.orientation(apk: baseDest.path)),
                 "report": report,
@@ -182,6 +193,10 @@ final class LCAndroidStore: ObservableObject {
                 try? data.write(to: dir.appendingPathComponent("meta.json"))
             }
             reload()
+            if LCAndroidABI.needs32Plugin(abis), !LCAndroid32Plugin.isEnabled {
+                lastNotice = "已安装 32 位应用「\(described.label ?? package)」。"
+                    + LCAndroid32Plugin.missingMessage
+            }
         } catch {
             lastError = error.localizedDescription
         }
@@ -200,6 +215,8 @@ final class LCAndroidStore: ObservableObject {
 /// icon can only be found by resolving manifest -> resources.arsc -> entry,
 /// never by guessing file names. This reads named entries for that walk.
 struct LCAndroidApkZip {
+    /// All central-directory entry names (ABI detection scans lib/<abi>/).
+    var entryNames: [String] { Array(entries.keys) }
     private let data: Data
     private struct Entry { var method: Int; var compressed: Int; var raw: Int; var local: Int }
     private var entries: [String: Entry] = [:]

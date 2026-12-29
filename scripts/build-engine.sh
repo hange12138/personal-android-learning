@@ -44,8 +44,8 @@ cp engine/src/cacert.pem build/module/
 # lands where /system/fonts resolves, so the engine's cascade and Skia both find it.
 mkdir -p build/module/android-system/fonts
 # Fetch Noto Sans CJK SC (OFL) at build time instead of storing binaries in git.
-curl -fsSL -o build/module/android-system/fonts/NotoSansCJK-Regular.otf https://github.com/notofonts/noto-cjk/raw/main/Sans/SubsetOTF/SC/NotoSansCJKsc-Regular.otf
-curl -fsSL -o build/module/android-system/fonts/NotoSansCJK-Bold.otf https://github.com/notofonts/noto-cjk/raw/main/Sans/SubsetOTF/SC/NotoSansCJKsc-Bold.otf
+curl -fsSL -o build/module/android-system/fonts/NotoSansCJK-Regular.otf https://raw.githubusercontent.com/googlefonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf
+curl -fsSL -o build/module/android-system/fonts/NotoSansCJK-Bold.otf https://raw.githubusercontent.com/googlefonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Bold.otf
 du -sh build/module/*
 
 echo "== Generate engine project =="
