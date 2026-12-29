@@ -304,7 +304,7 @@ public final class MediaCodec {
         if (mFrame == null || mFrame.getWidth() != mOutW || mFrame.getHeight() != mOutH) mFrame = Bitmap.createBitmap(mOutW, mOutH, Bitmap.Config.ARGB_8888);
         if (!husk.MediaCodecNative.renderFrame(o.frame, mFrame)) return;
         Canvas c;
-        try { c = s.lockCanvas(null); } catch (RuntimeException e) { return; }
+        try { c = s.lockCanvas(new Rect(0, 0, s.huskView != null ? s.huskView.getWidth() : mOutW, s.huskView != null ? s.huskView.getHeight() : mOutH)); } catch (RuntimeException e) { return; }
         if (c == null) return;
         try {
             int cw = c.getWidth(), ch = c.getHeight();

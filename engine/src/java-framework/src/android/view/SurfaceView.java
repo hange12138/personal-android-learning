@@ -16,7 +16,7 @@ public class SurfaceView extends View {
     private final Object mLock = new Object();
     private Bitmap mFront, mBack;
     private Canvas mBackCanvas;
-    private boolean mCreated, mLocked, mZOnTop, mFixed, mHasFrame;
+    private boolean mCreated, mLocked, mZOnTop, mFixed, mHasFrame, mBackStale;
     private int mFixedW, mFixedH, mFormat = PixelFormat.OPAQUE, mSurfaceW, mSurfaceH;
     private final Paint mClear = new Paint(), mBlit = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final SurfaceHolder mHolder = new SurfaceHolder() {
@@ -102,12 +102,16 @@ public class SurfaceView extends View {
             while (mLocked) { try { mLock.wait(); } catch (InterruptedException e) { return null; } if (!mCreated) return null; }
             int w = mSurfaceW, h = mSurfaceH;
             if (w <= 0 || h <= 0) return null;
+            boolean fullRedraw = dirty != null && dirty.left <= 0 && dirty.top <= 0 && dirty.right >= w && dirty.bottom >= h;
             if (mBack == null || mBack.getWidth() != w || mBack.getHeight() != h) {
                 if (mBackCanvas != null) mBackCanvas.huskRelease();
                 mBack = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
                 mBackCanvas = new Canvas(mBack);
-                if (mFront != null) mBackCanvas.drawBitmap(mFront, 0, 0, null);
+                if (mFront != null && !fullRedraw) mBackCanvas.drawBitmap(mFront, 0, 0, null);
+            } else if (mBackStale && !fullRedraw && mFront != null) {
+                mBackCanvas.drawBitmap(mFront, 0, 0, null);
             }
+            mBackStale = false;
             mLocked = true;
             int save = mBackCanvas.save();
             if (dirty != null) { mBackCanvas.clipRect(dirty); }
@@ -123,8 +127,8 @@ public class SurfaceView extends View {
             // swap: the posted buffer becomes the front, the next lock draws on a copy of it
             Bitmap f = mFront;
             mFront = mBack;
-            if (f != null && f.getWidth() == mFront.getWidth() && f.getHeight() == mFront.getHeight()) { mBackCanvas.huskRelease(); mBack = f; mBackCanvas = new Canvas(mBack); mBackCanvas.drawBitmap(mFront, 0, 0, null); }
-            else { mBack = null; if (mBackCanvas != null) mBackCanvas.huskRelease(); mBackCanvas = null; }
+            if (f != null && f.getWidth() == mFront.getWidth() && f.getHeight() == mFront.getHeight()) { mBackCanvas.huskRelease(); mBack = f; mBackCanvas = new Canvas(mBack); mBackStale = true; }
+            else { mBack = null; if (mBackCanvas != null) mBackCanvas.huskRelease(); mBackCanvas = null; mBackStale = false; }
             mHasFrame = true;
             mLocked = false;
             mLock.notifyAll();
