@@ -70,6 +70,11 @@ static gbitmap *bm_new(int w, int h)
     if (!b->px) { free(b); return NULL; }
     b->ctx = CGBitmapContextCreate(b->px, (size_t)w, (size_t)h, 8, b->stride, rgb(), kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
     if (!b->ctx) { free(b->px); free(b); return NULL; }
+    /* Font smoothing (stem darkening) is off by default in a bitmap context, which made all text
+     * look thin/washed out compared with Android and iOS. Turn it on like a window context. */
+    CGContextSetAllowsFontSmoothing(b->ctx, true);
+    CGContextSetShouldSmoothFonts(b->ctx, true);
+    CGContextSetShouldAntialias(b->ctx, true);
     return b;
 }
 /* libjnigraphics: native code reads and writes a Bitmap's pixels in place (Lottie's and Rive's renderers, image decoders). Husk's
@@ -244,7 +249,22 @@ static CTFontRef sized(gface *g, float size)
     unsigned h = ((unsigned)(uintptr_t)g * 2654435761u ^ (unsigned)q * 40503u) % 512;
     pthread_mutex_lock(&lock);
     if (cache[h].g == g && cache[h].q == q) { CTFontRef f = cache[h].f; CFRetain(f); pthread_mutex_unlock(&lock); return f; }
-    CTFontRef f = CTFontCreateCopyWithAttributes(g->base, q / 8.0, NULL, NULL);
+    /* CJK fallback: Roboto has no Han glyphs and the variable-font weight axis does not reach the
+     * system fallback, so Chinese text always came out in a thin regular weight. Give CoreText an
+     * explicit cascade to PingFang SC at the matching weight. */
+    const char *pf = g->weight >= 600 ? "PingFangSC-Semibold" : g->weight >= 500 ? "PingFangSC-Medium"
+                   : g->weight <= 200 ? "PingFangSC-Thin" : g->weight <= 300 ? "PingFangSC-Light" : "PingFangSC-Regular";
+    CFStringRef pfname = CFStringCreateWithCString(NULL, pf, kCFStringEncodingUTF8);
+    const void *dk[] = { kCTFontNameAttribute }; const void *dv[] = { pfname };
+    CFDictionaryRef dattrs = CFDictionaryCreate(NULL, dk, dv, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CTFontDescriptorRef pfdesc = CTFontDescriptorCreateWithAttributes(dattrs);
+    const void *casc[] = { pfdesc };
+    CFArrayRef cascade = CFArrayCreate(NULL, casc, 1, &kCFTypeArrayCallBacks);
+    const void *ak[] = { kCTFontCascadeListAttribute }; const void *av[] = { cascade };
+    CFDictionaryRef attrs = CFDictionaryCreate(NULL, ak, av, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes(attrs);
+    CTFontRef f = CTFontCreateCopyWithAttributes(g->base, q / 8.0, NULL, desc);
+    CFRelease(desc); CFRelease(attrs); CFRelease(cascade); CFRelease(pfdesc); CFRelease(dattrs); CFRelease(pfname);
     if (cache[h].f) CFRelease(cache[h].f);
     cache[h].g = g; cache[h].q = q; cache[h].f = f;
     CFRetain(f);
