@@ -1,23 +1,30 @@
-// LCAndroidEngine.swift — dlopen wrapper over the embedded AndroidEngine.framework
-// (Husk translation layer). No link-time dependency: symbols are resolved at
-// runtime so the host builds without pbxproj changes.
+// LCAndroidEngine.swift — dlopen wrapper over the AndroidEngine.framework
+// plugin (Husk translation layer), imported by the user into
+// Documents/AndroidEngine/ (see LCAndroidPlugin). No link-time dependency:
+// symbols are resolved at runtime so the host builds without pbxproj changes.
 import Foundation
 import UIKit
 
 enum LCAndroidEngine {
-    // MARK: paths (framework is embedded in LiveContainer.app/Frameworks)
+    // MARK: paths (plugin in Documents/AndroidEngine/, embedded copy only
+    // as a developer fallback — release IPAs do not embed the engine)
 
     static var frameworkDir: String {
-        (Bundle.main.privateFrameworksPath ?? "") + "/AndroidEngine.framework"
+        if LCAndroidPlugin.isInstalled { return LCAndroidPlugin.frameworkURL.path }
+        return (Bundle.main.privateFrameworksPath ?? "") + "/AndroidEngine.framework"
     }
     static var anglePath: String { frameworkDir + "/Frameworks/libANGLE-shared.dylib" }
     static var caPath: String { frameworkDir + "/cacert.pem" }
     static var javaRuntimePath: String { frameworkDir + "/java-runtime" }
     static var androidSystemPath: String { frameworkDir + "/android-system" }
 
-    static var isEmbedded: Bool {
+    /// Engine available (plugin imported, or dev-embedded fallback).
+    static var isAvailable: Bool {
         FileManager.default.fileExists(atPath: frameworkDir + "/AndroidEngine")
     }
+    /// True once dlopen succeeded in this process; plugin swaps then need
+    /// an app restart to take effect.
+    static var isLoaded: Bool { handle != nil }
 
     // MARK: symbol loading
 
