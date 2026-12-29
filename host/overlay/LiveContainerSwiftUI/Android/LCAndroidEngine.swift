@@ -4,6 +4,7 @@
 // symbols are resolved at runtime so the host builds without pbxproj changes.
 import Foundation
 import UIKit
+import Darwin
 
 enum LCAndroidEngine {
     // MARK: paths (plugin in Documents/AndroidEngine/, embedded copy only
