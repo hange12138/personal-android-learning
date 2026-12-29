@@ -1,31 +1,30 @@
 // LCAndroidEngine.swift — dlopen wrapper over the AndroidEngine.framework
-// plugin (Husk translation layer), imported by the user into
-// Documents/AndroidEngine/ (see LCAndroidPlugin). No link-time dependency:
+// UIAddOn plugin (Husk translation layer) in Documents/Tweaks/UIAddOns/
+// (see LCAndroidPlugin). LC's TweakLoader already loads it into this
+// process at startup when the add-on toggle is on; dlopen'ing the same
+// path here just returns the existing handle. No link-time dependency:
 // symbols are resolved at runtime so the host builds without pbxproj changes.
 import Foundation
 import UIKit
 import Darwin
 
 enum LCAndroidEngine {
-    // MARK: paths (plugin in Documents/AndroidEngine/, embedded copy only
-    // as a developer fallback — release IPAs do not embed the engine)
+    // MARK: paths (UIAddOn plugin in Documents/Tweaks/UIAddOns/)
 
-    static var frameworkDir: String {
-        if LCAndroidPlugin.isInstalled { return LCAndroidPlugin.frameworkURL.path }
-        return (Bundle.main.privateFrameworksPath ?? "") + "/AndroidEngine.framework"
-    }
+    static var frameworkDir: String { LCAndroidPlugin.frameworkURL.path }
     static var anglePath: String { frameworkDir + "/Frameworks/libANGLE-shared.dylib" }
     static var caPath: String { frameworkDir + "/cacert.pem" }
     static var javaRuntimePath: String { frameworkDir + "/java-runtime" }
     static var androidSystemPath: String { frameworkDir + "/android-system" }
 
-    /// Engine available (plugin imported, or dev-embedded fallback).
-    static var isAvailable: Bool {
-        FileManager.default.fileExists(atPath: frameworkDir + "/AndroidEngine")
+    /// Engine available: plugin imported and add-on toggle on.
+    static var isAvailable: Bool { LCAndroidPlugin.isEnabled }
+    /// True once the plugin image is loaded in this process — either by
+    /// TweakLoader at startup (constructor exports lc_android_engine_ready)
+    /// or by our own dlopen. Plugin swaps then need an app restart.
+    static var isLoaded: Bool {
+        handle != nil || dlsym(UnsafeMutableRawPointer(bitPattern: -2), "lc_android_engine_ready") != nil
     }
-    /// True once dlopen succeeded in this process; plugin swaps then need
-    /// an app restart to take effect.
-    static var isLoaded: Bool { handle != nil }
 
     // MARK: symbol loading
 
