@@ -13,8 +13,9 @@ import java.util.ArrayList;
  */
 public final class ViewRoot implements ViewParent {
     private static final ArrayList<ViewRoot> sRoots = new ArrayList<>();
-    private static Bitmap sScreen;
-    private static Canvas sCanvas;
+    private static final Bitmap[] sScreens = new Bitmap[2];
+    private static final Canvas[] sCanvases = new Canvas[2];
+    private static int sScreenIndex;
     private static boolean sScheduled, sPresentedAny;
     private static Handler sMain;
     private static int sNextViewId = 0x00100000;
@@ -319,11 +320,17 @@ public final class ViewRoot implements ViewParent {
     }
     private static void drawAll(ArrayList<ViewRoot> roots) {
         int sw = screenW(), sh = screenH();
-        if (sScreen == null || sScreen.getWidth() != sw || sScreen.getHeight() != sh) {
-            if (sCanvas != null) sCanvas.huskRelease();
-            sScreen = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888);
-            sCanvas = new Canvas(sScreen);
+        // Double-buffered: present() borrows the bitmap's pixels (no whole-frame copy), so alternate
+        // two screen bitmaps and never redraw into the one the render thread may still be uploading.
+        sScreenIndex ^= 1;
+        if (sScreens[sScreenIndex] == null || sScreens[sScreenIndex].getWidth() != sw || sScreens[sScreenIndex].getHeight() != sh) {
+            if (sCanvases[sScreenIndex] != null) sCanvases[sScreenIndex].huskRelease();
+            sScreens[sScreenIndex] = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888);
+            sCanvases[sScreenIndex] = new Canvas(sScreens[sScreenIndex]);
         }
+        Bitmap sScreen = sScreens[sScreenIndex];
+        Canvas sCanvas = sCanvases[sScreenIndex];
+        Gfx.awaitReusable(sScreen.huskNative());
         sScreen.eraseColor(0);
         int gen = sScreen.getGenerationId();
         Paint dim = null;
